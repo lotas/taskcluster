@@ -1,0 +1,93 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from scripts import group_eta_baselines as g
+from scripts import group_eta_queueaware as q
+
+
+def test_lognormal_cond_q_unconditioned_hits_p50_p90():
+    assert q.lognormal_cond_q(600, 1800, 0.0, 0.5) == pytest.approx(600)
+    assert q.lognormal_cond_q(600, 1800, 0.0, 0.9) == pytest.approx(1800)
+
+
+def test_lognormal_cond_q_conditions_and_tail():
+    # given X > p50 the conditional median is the unconditional 75th pct (> p50)
+    v = q.lognormal_cond_q(600, 1800, 600, 0.5)
+    assert 600 < v < 1800
+    # far past the tail: elapsed * TAIL_MULT
+    assert q.lognormal_cond_q(600, 1800, 1e6, 0.9) == pytest.approx(1e6 * 1.5)
+    # degenerate p90 <= p50 still finite and >= p50
+    assert q.lognormal_cond_q(600, 500, 0.0, 0.9) >= 600
+
+
+def _b1():
+    rng = np.random.default_rng(0)
+    tk = pd.DataFrame({"gid": np.arange(400), "repo_family": "try", "normalized_name": "slow",
+                       "offset": rng.uniform(10000, 20000, 400)})
+    for c in ("repo_family", "normalized_name"):
+        tk[c] = tk[c].astype("category")
+    return g.fit_b1(tk)
+
+
+def _runs():
+    # group 1, tau = 100 + 900 = 1000:
+    #   a: resolved at 500 -> dropped
+    #   b: running since 800, run p50 600 / p90 1200
+    #   c: pending since 900, wait p50 300 / p90 600, run p50 100 / p90 200
+    #   d: no runs (unscheduled) -> queue mode uses queue Q / name "slow" stream
+    #   e: run 0 resolved at 950, retry run 1 pending at 2000 -> unscheduled at tau
+    nan = np.nan
+    rows = [
+        # task, name, queue, run, pending, started, resolved, w50, w90, r50, r90, predicted_at
+        ("a", "fast", "Q", 0, 10, 20, 500, 10, 20, 400, 500, 11),
+        ("b", "fast", "Q", 0, 700, 800, 1500, 100, 200, 600, 1200, 701),
+        ("c", "fast", "Q", 0, 900, nan, nan, 300, 600, 100, 200, 901),
+        ("d", "slow", "Q", None, nan, nan, nan, nan, nan, nan, nan, nan),
+        ("e", "slow", "R", 0, 100, 200, 950, nan, nan, nan, nan, nan),
+        ("e", "slow", "R", 1, 2000, 2100, 2500, nan, nan, nan, nan, nan),
+    ]
+    df = pd.DataFrame(rows, columns=["task_id", "normalized_name", "task_queue_id", "run_id", "pending", "started",
+                                     "resolved", "wait_p50_s", "wait_p90_s", "run_p50_s", "run_p90_s", "predicted_at"])
+    df["run_id"] = df["run_id"].astype("Int16")
+    df["gid"] = 1
+    df["repo_family"] = pd.Categorical(["try"] * len(df))
+    df["normalized_name"] = df["normalized_name"].astype("category")
+    return df
+
+
+def test_task_states():
+    st = q.task_states(_runs(), pd.Series({1: 1000.0})).set_index("task_id")
+    assert "a" not in st.index
+    assert st["state"].to_dict() == {"b": "running", "c": "pending", "d": "unscheduled", "e": "unscheduled"}
+
+
+def test_task_quantiles_running_pending_and_queue_unscheduled():
+    st = q.task_states(_runs(), pd.Series({1: 1000.0}))
+    st["t0"] = 0.0
+    stream = pd.DataFrame({"predicted_at": [990.0, 995.0], "task_queue_id": ["Q", "Z"],
+                           "normalized_name": ["x", "slow"],
+                           "wait_p50_s": [50.0, 9.0], "wait_p90_s": [100.0, 9.0],
+                           "run_p50_s": [9.0, 1000.0], "run_p90_s": [9.0, 2000.0]})
+    tq = q.task_quantiles(st, _b1(), stream, "queue").set_index(st["task_id"])
+    assert tq.loc["b", "src"] == "running" and tq.loc["b", "p50"] > 1000 + 0  # started 800 + D | D > 200
+    assert tq.loc["b", "p50"] == pytest.approx(800 + q.lognormal_cond_q(600, 1200, 200, 0.5))
+    assert tq.loc["c", "p50"] == pytest.approx(900 + q.lognormal_cond_q(300, 600, 100, 0.5) + 100)
+    assert tq.loc["d", "src"] == "queue"
+    assert tq.loc["d", "p50"] == pytest.approx(1000 + 50 + 1000)
+    # e: queue R has no stream -> B1 history fallback (slow ~ U(10000, 20000) given > 1000)
+    assert tq.loc["e", "src"] == "b1"
+    assert 14000 < tq.loc["e", "p50"] < 16000
+    assert (tq["p90"] >= tq["p50"]).all()
+    # b1 mode: d falls back to history too
+    tb = q.task_quantiles(st, _b1(), stream, "b1").set_index(st["task_id"])
+    assert tb.loc["d", "src"] == "b1"
+
+
+def test_predict_b2q_max_over_tasks():
+    groups = pd.DataFrame({"t0": [0.0], "t_pred": [100.0]}, index=[1])
+    stream = pd.DataFrame(columns=["predicted_at", "task_queue_id", "normalized_name",
+                                   "wait_p50_s", "wait_p90_s", "run_p50_s", "run_p90_s"], dtype=float)
+    out = q.predict_b2q(_b1(), _runs(), groups, stream, 900.0, "queue")
+    assert list(out.index) == [1]
+    assert 14000 < out.loc[1, "p50"] < 16000  # max is the history-fallback "slow" tasks
