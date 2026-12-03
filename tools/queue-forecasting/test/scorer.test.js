@@ -139,5 +139,5 @@ test('pickEstimator: B1c is the default, then B1c*, then B0, then whatever is li
 
 test('isStaticEstimator: B2* in-flight re-estimates are not static', () => {
   for (const e of ['B0', 'B1c', 'B1c*', 'B1c**']) assert.ok(isStaticEstimator(e), e);
-  for (const e of ['B2*+15m', 'B2*+120m']) assert.ok(!isStaticEstimator(e), e);
+  for (const e of ['B2*+15m', 'B2*+120m', 'B2q*+15m', 'B2q*+120m']) assert.ok(!isStaticEstimator(e), e);
 });

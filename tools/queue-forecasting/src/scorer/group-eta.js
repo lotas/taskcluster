@@ -28,13 +28,14 @@ export const MODEL_FORMAT = 'group-eta-tables-v1';
 export const ESTIMATOR_PREFERENCE = ['B1c', 'B1c*', 'B0'];
 
 /**
- * Prefix of the B2* in-flight re-estimates ('B2*+15m' ... 'B2*+120m', trainer
+ * In-flight re-estimates are named '<estimator>+<c>m' ('B2*+15m', 'B2q*+120m', trainer
  * scripts/group_eta_live.py --b2). Same table, but a re-estimate at t_pred + c for
  * still-running groups, scored on remaining time (weekly report §6b). Internal
  * shadow only: kept out of static scorecards, the API and the playground.
+ * Static estimator names (B0, B1c, B1c*, ...) never contain '+'.
  */
-export const INFLIGHT_PREFIX = 'B2*+';
-export const isStaticEstimator = name => !name.startsWith(INFLIGHT_PREFIX);
+export const INFLIGHT_MARKER = '+';
+export const isStaticEstimator = name => !name.includes(INFLIGHT_MARKER);
 
 /** First preferred estimator present in `names`, else the first name, else null. */
 export function pickEstimator(names) {

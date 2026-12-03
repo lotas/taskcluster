@@ -163,10 +163,10 @@ test('handler: group -> eta, original-graph status, truncation', async () => {
   assert.strictEqual(b.truncated, true);
   assert.strictEqual(b.tasks.length, GROUP_TASK_LIMIT);
   assert.strictEqual(b.tasks[0].latestRun, null);
-  // B2* in-flight shadow rows are excluded from the API
+  // In-flight shadow rows (B2*+<c>m, B2q*+<c>m) are excluded from the API
   const shadowQ = pool.calls.find(c => c.sql.includes('FROM queue_forecast_group_predictions_shadow'));
-  assert.match(shadowQ.sql, /left\(estimator, length\(\$2\)\) <> \$2/);
-  assert.deepStrictEqual(shadowQ.params, [TID, 'B2*+']);
+  assert.match(shadowQ.sql, /strpos\(estimator, \$2\) = 0/);
+  assert.deepStrictEqual(shadowQ.params, [TID, '+']);
 });
 
 test('handler: unknown group -> 404', async () => {

@@ -180,3 +180,37 @@ test('predictWait returns null when no level matches (no global)', async () => {
   assert.equal(stats.predictWait({ task_queue_id: 'x' }), null);
   assert.equal(stats.predictDuration({ metadata_name: 'x' }), null);
 });
+
+test('refresh runs its queries one at a time (shared pool with the prediction loop)', async () => {
+  let inFlight = 0, maxInFlight = 0, calls = 0;
+  const pool = {
+    async query() {
+      calls++;
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(r => setTimeout(r, 2));
+      inFlight--;
+      return { rows: [] };
+    },
+  };
+  const stats = new BaselineStats(pool);
+  await stats.refresh();
+  assert.equal(maxInFlight, 1);
+  assert.equal(calls, 12); // anomalous dates + 11 stats queries
+  assert.equal(stats._refreshing, false);
+});
+
+test('refresh({concurrent: true}) fires all queries at once (startup only)', async () => {
+  let inFlight = 0, maxInFlight = 0;
+  const pool = {
+    async query() {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(r => setTimeout(r, 2));
+      inFlight--;
+      return { rows: [] };
+    },
+  };
+  await new BaselineStats(pool).refresh({ concurrent: true });
+  assert.equal(maxInFlight, 11);
+});

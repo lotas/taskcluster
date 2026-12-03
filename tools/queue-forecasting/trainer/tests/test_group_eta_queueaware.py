@@ -91,3 +91,29 @@ def test_predict_b2q_max_over_tasks():
     out = q.predict_b2q(_b1(), _runs(), groups, stream, 900.0, "queue")
     assert list(out.index) == [1]
     assert 14000 < out.loc[1, "p50"] < 16000  # max is the history-fallback "slow" tasks
+
+
+def test_cap_waits_clamps_at_approx_deadline():
+    runs = pd.DataFrame({"created": [0.0, 0.0, 0.0], "pending": [3600.0, 3600.0, np.nan],
+                         "wait_p50_s": [400_000.0, 600.0, 500.0], "wait_p90_s": [900_000.0, 1800.0, 700.0]})
+    out = q.cap_waits(runs)
+    cap = q.DEADLINE_APPROX_S - 3600.0
+    assert out.loc[0, "wait_p50_s"] == cap and out.loc[0, "wait_p90_s"] == cap
+    assert out.loc[1, "wait_p50_s"] == 600.0 and out.loc[1, "wait_p90_s"] == 1800.0  # under the cap
+    assert out.loc[2, "wait_p50_s"] == 500.0  # no pending: left as-is
+    assert runs.loc[0, "wait_p50_s"] == 400_000.0  # input not mutated
+
+
+def test_fit_b2q_factors_and_predict_star_b1_mode():
+    """Factors fitted on groups whose raw B2q p50 is exact give f50 ~1; predict_b2q_star
+    then returns the raw spans floored at the elapsed time."""
+    runs = _runs()
+    groups = pd.DataFrame({"t0": [0.0], "t_pred": [100.0], "repo_family": ["try"]}, index=[1])
+    raw = q.predict_b2q(_b1(), runs, groups, None, 900.0, "b1")
+    cal = groups.assign(end=raw.loc[1, "p50"], span=raw.loc[1, "p50"])
+    f = q.fit_b2q_factors(_b1(), cal, runs)
+    assert set(f) == {15, 30, 60, 120}
+    assert f[15].loc["__global__", "f50"] == pytest.approx(1.0)
+    out = q.predict_b2q_star(_b1(), f[15], groups, runs, 900.0)
+    assert out.loc[1, "p50"] == pytest.approx(raw.loc[1, "p50"])
+    assert out.loc[1, "p90"] >= out.loc[1, "p50"] >= 1000.0

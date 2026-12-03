@@ -170,7 +170,8 @@ async function main() {
     throw new Error(`shadow ${SHADOW_WAIT_STEM} anomaly_filter differs from ${WAIT_STEM}; ` +
       'it cannot share the served baseline stats');
   }
-  await stats.refresh();
+  // Concurrent is fine here: the prediction loop has not started yet.
+  await stats.refresh({ concurrent: true });
   log('baseline stats refreshed');
   stats.startPeriodicRefresh();
 

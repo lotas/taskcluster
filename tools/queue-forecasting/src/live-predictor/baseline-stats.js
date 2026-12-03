@@ -226,6 +226,7 @@ export class BaselineStats {
     this._waitFilter     = this._opts.waitFilterAnomalous;
     this._durationFilter = this._opts.durationFilterAnomalous;
     this._refreshTimer   = null;
+    this._refreshing     = false;
 
     this._wait = {
       byQueuePriorityAndBucket: new Map(),
@@ -247,6 +248,8 @@ export class BaselineStats {
   startPeriodicRefresh() {
     if (this._refreshTimer) return;
     this._refreshTimer = setInterval(() => {
+      // Skip a tick while the previous refresh still runs (slow under IO load).
+      if (this._refreshing) return;
       this.refresh().catch(() => {});
     }, this._refreshIntervalMs);
     this._refreshTimer.unref?.();
@@ -259,7 +262,20 @@ export class BaselineStats {
     }
   }
 
-  async refresh() {
+  /**
+   * @param {{concurrent?: boolean}} [opts] concurrent: fire all queries at once.
+   *   Only for a startup refresh, before the prediction loop uses the pool.
+   */
+  async refresh({ concurrent = false } = {}) {
+    this._refreshing = true;
+    try {
+      await this._refresh(concurrent);
+    } finally {
+      this._refreshing = false;
+    }
+  }
+
+  async _refresh(concurrent) {
     const cutoff = new Date();
 
     // Fetch anomalous dates for whichever targets need filtering.
@@ -274,19 +290,34 @@ export class BaselineStats {
     const we = this._waitFilter;
     const de = this._durationFilter;
 
-    const [wpb, wb, wq, wp, wg, dm, dn, dk, dq, ds, dg] = await Promise.all([
-      this._pool.query(WAIT_BY_QUEUE_PRIORITY_AND_BUCKET(we), waitParams),
-      this._pool.query(WAIT_BY_QUEUE_AND_BUCKET(we), waitParams),
-      this._pool.query(WAIT_BY_QUEUE(we), waitParams),
-      this._pool.query(WAIT_BY_PRIORITY_AND_BUCKET(we), waitParams),
-      this._pool.query(WAIT_GLOBAL(we), waitParams),
-      this._pool.query(DURATION_BY_METADATA_NAME(de), durationParams),
-      this._pool.query(DURATION_BY_NORMALIZED_NAME(de), durationParams),
-      this._pool.query(DURATION_BY_KIND_TEST_TYPE(de), durationParams),
-      this._pool.query(DURATION_BY_QUEUE(de), durationParams),
-      this._pool.query(DURATION_BY_SCHEDULER(de), durationParams),
-      this._pool.query(DURATION_GLOBAL(de), durationParams),
-    ]);
+    // Sequential on purpose: the pool is shared with the prediction loop
+    // (live-predictor max=10). Firing all 11 at once took every connection,
+    // and prediction cycles stalled for the whole refresh (2-30 min under IO
+    // load, 2026-12-02). One at a time leaves the rest of the pool free and the
+    // scans don't fight each other for the same pages.
+    const specs = [
+      [WAIT_BY_QUEUE_PRIORITY_AND_BUCKET(we), waitParams],
+      [WAIT_BY_QUEUE_AND_BUCKET(we), waitParams],
+      [WAIT_BY_QUEUE(we), waitParams],
+      [WAIT_BY_PRIORITY_AND_BUCKET(we), waitParams],
+      [WAIT_GLOBAL(we), waitParams],
+      [DURATION_BY_METADATA_NAME(de), durationParams],
+      [DURATION_BY_NORMALIZED_NAME(de), durationParams],
+      [DURATION_BY_KIND_TEST_TYPE(de), durationParams],
+      [DURATION_BY_QUEUE(de), durationParams],
+      [DURATION_BY_SCHEDULER(de), durationParams],
+      [DURATION_GLOBAL(de), durationParams],
+    ];
+    let results;
+    if (concurrent) {
+      results = await Promise.all(specs.map(([sql, params]) => this._pool.query(sql, params)));
+    } else {
+      results = [];
+      for (const [sql, params] of specs) {
+        results.push(await this._pool.query(sql, params));
+      }
+    }
+    const [wpb, wb, wq, wp, wg, dm, dn, dk, dq, ds, dg] = results;
 
     this._wait = {
       byQueuePriorityAndBucket: toMap(wpb.rows),

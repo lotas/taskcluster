@@ -16,6 +16,12 @@ const INTERVAL_MS = parseInt(process.env.DASHBOARD_INTERVAL_MS || '3600000', 10)
 const AGGREGATIONS_WINDOW_DAYS = parseInt(process.env.AGGREGATIONS_WINDOW_DAYS || '30', 10);
 const AGGREGATIONS_REFRESH_MS = parseInt(process.env.DASHBOARD_AGGREGATIONS_INTERVAL_MS || '21600000', 10); // 6 hours
 const DAILY_HEALTH_WINDOW_DAYS = parseInt(process.env.DAILY_HEALTH_WINDOW_DAYS || '60', 10);
+// Heavy cached stats (aggregations, shadow, group-ETA scorecard) refresh once a day,
+// on the first hourly cycle after this UTC hour; set it to '' to fall back to the
+// per-cache *_INTERVAL_MS ages. 10:00Z keeps clear of the group-eta fit (07:15Z),
+// the Wed walk-forward (00:00Z, ~6h) and the Tue weekly report (06:00Z).
+const HEAVY_DAILY_UTC_HOUR = (process.env.DASHBOARD_HEAVY_DAILY_UTC_HOUR ?? '10') === ''
+  ? null : parseInt(process.env.DASHBOARD_HEAVY_DAILY_UTC_HOUR ?? '10', 10);
 const AGGREGATIONS_CACHE_VERSION = 1;
 const AGGREGATIONS_CACHE_PATH = path.join(OUTPUT_DIR, 'aggregations-cache.json');
 
@@ -45,7 +51,23 @@ function formatInterval(ms) {
 const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres@localhost:5433/forecasting';
 
 // Generic JSON result cache for slow historical queries (aggregations, shadow).
-// `spec` = { label, path, version, windowDays, refreshMs, compute(pool) }.
+// `spec` = { label, path, version, windowDays, refreshMs, compute(pool), isValid?(data) }.
+
+// Start of the current daily refresh period: today's HEAVY_DAILY_UTC_HOUR:00Z,
+// or yesterday's if that hour has not come yet. Null when daily mode is off.
+function dailyBoundaryMs(nowMs = Date.now()) {
+  if (HEAVY_DAILY_UTC_HOUR == null) return null;
+  const d = new Date(nowMs);
+  let b = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), HEAVY_DAILY_UTC_HOUR);
+  if (b > nowMs) b -= 86400 * 1000;
+  return b;
+}
+
+function refreshScheduleText(refreshMs) {
+  return HEAVY_DAILY_UTC_HOUR == null
+    ? `every ${formatInterval(refreshMs)}`
+    : `daily after ${String(HEAVY_DAILY_UTC_HOUR).padStart(2, '0')}:00Z`;
+}
 function readResultCache(spec) {
   if (!fs.existsSync(spec.path)) return null;
 
@@ -55,7 +77,8 @@ function readResultCache(spec) {
     if (cache.version !== spec.version ||
         cache.windowDays !== spec.windowDays ||
         !Number.isFinite(generatedAtMs) ||
-        !cache.data || typeof cache.data !== 'object') {
+        !cache.data || typeof cache.data !== 'object' ||
+        (spec.isValid && !spec.isValid(cache.data))) {
       console.warn(`[dashboard-gen] ignoring incompatible ${spec.label} cache`);
       return null;
     }
@@ -82,7 +105,10 @@ function writeResultCache(spec, result) {
 async function getCachedResult(pool, spec) {
   const cached = readResultCache(spec);
   const cacheAgeMs = cached ? Date.now() - cached.generatedAtMs : null;
-  if (cached && cacheAgeMs >= 0 && cacheAgeMs < spec.refreshMs) {
+  const boundary = dailyBoundaryMs();
+  const fresh = cached && cacheAgeMs >= 0 &&
+    (boundary == null ? cacheAgeMs < spec.refreshMs : cached.generatedAtMs >= boundary);
+  if (fresh) {
     console.log(
       `[dashboard-gen] using ${spec.label} cache from ${cached.generatedAt} ` +
       `(age ${formatInterval(cacheAgeMs)})`,
@@ -111,38 +137,34 @@ async function getCachedResult(pool, spec) {
 
 // ─── DB Queries ──────────────────────────────────────────────────────────────
 
+// Row counts are planner estimates (pg_class.reltuples, refreshed by autovacuum/
+// analyze): exact count(*) over the 15-30 GB tables cost ~130 s every hour.
+// Each max() is a scalar subquery so it can use the column's btree index.
 async function queryTableHealth(pool) {
   const { rows } = await pool.query(`
-    SELECT 'queue_forecast_tasks' AS table_name,
-           count(*)::bigint AS row_count,
-           max(enriched_at) AS newest_ts
-      FROM queue_forecast_tasks
-    UNION ALL
-    SELECT 'queue_forecast_task_runs',
-           count(*)::bigint,
-           greatest(max(pending_at), max(started_at), max(resolved_at))
-      FROM queue_forecast_task_runs
-    UNION ALL
-    SELECT 'queue_forecast_worker_counts',
-           count(*)::bigint,
-           max(sampled_at)
-      FROM queue_forecast_worker_counts
-    UNION ALL
-    SELECT 'queue_forecast_daily_health',
-           count(*)::bigint,
-           max(computed_at)
-      FROM queue_forecast_daily_health
-    UNION ALL
-    SELECT 'queue_forecast_run_predictions',
-           count(*)::bigint,
-           max(predicted_at)
-      FROM queue_forecast_run_predictions
-    UNION ALL
-    SELECT 'queue_forecast_worker_pools',
-           count(*)::bigint,
-           max(refreshed_at)
-      FROM queue_forecast_worker_pools
-    ORDER BY table_name;
+    SELECT x.table_name,
+           greatest(c.reltuples, 0)::bigint AS row_count,
+           x.newest_ts
+      FROM (VALUES
+        ('queue_forecast_tasks',
+         (SELECT max(enriched_at) FROM queue_forecast_tasks WHERE enriched_at IS NOT NULL)),
+        ('queue_forecast_task_runs',
+         greatest((SELECT max(pending_at) FROM queue_forecast_task_runs),
+                  (SELECT max(started_at) FROM queue_forecast_task_runs WHERE started_at IS NOT NULL),
+                  (SELECT max(resolved_at) FROM queue_forecast_task_runs WHERE resolved_at IS NOT NULL))),
+        ('queue_forecast_worker_counts',
+         (SELECT max(sampled_at) FROM queue_forecast_worker_counts)),
+        ('queue_forecast_daily_health',
+         (SELECT max(computed_at) FROM queue_forecast_daily_health)),
+        ('queue_forecast_run_predictions',
+         (SELECT max(predicted_at) FROM queue_forecast_run_predictions)),
+        ('queue_forecast_worker_pools',
+         (SELECT max(refreshed_at) FROM queue_forecast_worker_pools))
+      ) AS x(table_name, newest_ts)
+      LEFT JOIN pg_class c
+        ON c.relname = x.table_name AND c.relkind = 'r'
+       AND c.relnamespace = 'public'::regnamespace
+     ORDER BY x.table_name;
   `);
   return rows;
 }
@@ -1003,7 +1025,7 @@ function confidenceCells(kind, level, p50, p90) {
 
 function renderTableHealth(rows) {
   let html = `<table><thead><tr>
-    <th>Table</th><th class="r">Rows</th><th>Newest</th><th>Age</th>
+    <th>Table</th><th class="r">Rows (est.)</th><th>Newest</th><th>Age</th>
   </tr></thead><tbody>`;
   for (const r of rows) {
     html += `<tr>
@@ -2161,6 +2183,30 @@ function renderShadowByBucket(rows) {
 const GROUP_SCORE_DAYS = parseInt(process.env.GROUP_SCORE_DAYS || '7', 10);
 const GROUP_RECENT_HOURS = parseInt(process.env.GROUP_RECENT_HOURS || '6', 10);
 const GROUP_SCORE_MIN_AGE_HOURS = parseInt(process.env.GROUP_SCORE_MIN_AGE_HOURS || '6', 10);
+const GROUP_SCORE_CACHE_PATH = path.join(OUTPUT_DIR, 'group-score-cache.json');
+const GROUP_SCORE_CACHE_VERSION = 1;
+const GROUP_SCORE_REFRESH_MS = 24 * 3600 * 1000; // only used when daily mode is off
+
+// The 7-day scorecard scan took ~190 s every hour; it is cached like the
+// aggregations and recomputed when the live estimator set changes.
+function getGroupEtaScored(pool, estimators) {
+  const key = [...estimators].sort().join(',');
+  return getCachedResult(pool, {
+    label: 'group ETA scorecard',
+    path: GROUP_SCORE_CACHE_PATH,
+    version: GROUP_SCORE_CACHE_VERSION,
+    windowDays: GROUP_SCORE_DAYS,
+    refreshMs: GROUP_SCORE_REFRESH_MS,
+    isValid: data => data.estimatorsKey === key,
+    compute: async p => ({
+      data: {
+        estimatorsKey: key,
+        rows: await timed('queryGroupEtaScored', queryGroupEtaScored(p, GROUP_SCORE_DAYS, estimators, GROUP_SCORE_MIN_AGE_HOURS)),
+      },
+      generatedAt: new Date().toISOString(),
+    }),
+  });
+}
 const GROUP_TRY_BARS = { covLo: 0.85, covHi: 0.93, w2x: 0.70 };
 const GROUP_SIZE_BUCKETS = [
   { label: '5–49', lo: 0, hi: 50 },
@@ -2251,13 +2297,13 @@ async function queryGroupEtaData(pool) {
   const meta = allMeta.filter(m => newest - new Date(m.last_predicted_at).getTime() <= 3600 * 1000);
   const estimators = meta.map(m => m.estimator);
   const primary = pickGroupEstimator(meta);
-  const scored = estimators.length
-    ? await timed('queryGroupEtaScored', queryGroupEtaScored(pool, GROUP_SCORE_DAYS, estimators, GROUP_SCORE_MIN_AGE_HOURS))
-    : [];
+  const scoredResult = estimators.length ? await getGroupEtaScored(pool, estimators) : null;
+  const scored = scoredResult ? scoredResult.data.rows : [];
+  const scoredAt = scoredResult ? scoredResult.generatedAt : null;
   const recent = primary
     ? await timed('queryGroupEtaRecent', queryGroupEtaRecent(pool, GROUP_RECENT_HOURS, primary))
     : [];
-  return { meta, estimators, primary, scored, recent };
+  return { meta, estimators, primary, scored, scoredAt, recent };
 }
 
 function groupMetrics(rows) {
@@ -2804,7 +2850,7 @@ ${data.topRunMisses}
   return renderPage({
     title: 'Aggregations — Queue Forecasting',
     h1Html: 'Prediction Aggregations (served model)',
-    headerMetaHtml: `Aggregations computed ${generatedAt} · page rendered ${now} · refreshes every ${formatInterval(AGGREGATIONS_REFRESH_MS)}`,
+    headerMetaHtml: `Aggregations computed ${generatedAt} · page rendered ${now} · recomputed ${refreshScheduleText(AGGREGATIONS_REFRESH_MS)}`,
     active: 'aggregations.html',
     bodyHtml,
     extraStyle: tocStyle,
@@ -2848,7 +2894,7 @@ ${renderShadowByBucket(d.byBucket)}
   return renderPage({
     title: 'Shadow vs Served — Queue Forecasting',
     h1Html: 'Shadow vs Served (wait)',
-    headerMetaHtml: `Computed ${computed} · page rendered ${now} · recomputed every ${formatInterval(SHADOW_REFRESH_MS)}`,
+    headerMetaHtml: `Computed ${computed} · page rendered ${now} · recomputed ${refreshScheduleText(SHADOW_REFRESH_MS)}`,
     bodyHtml,
     active: 'shadow.html',
   });
@@ -2884,7 +2930,9 @@ ${renderGroupRecent(g)}
   return renderPage({
     title: 'Group ETA — Queue Forecasting',
     h1Html: 'Task-Group ETA (shadow)',
-    headerMetaHtml: `Generated ${now} · refreshes every ${formatInterval(INTERVAL_MS)} · design: group-eta-plan.md`,
+    headerMetaHtml: `Generated ${now} · refreshes every ${formatInterval(INTERVAL_MS)}` +
+      (g.scoredAt ? ` · scorecard computed ${esc(g.scoredAt.replace('T', ' ').slice(0, 16))}Z (${refreshScheduleText(GROUP_SCORE_REFRESH_MS)})` : '') +
+      ' · design: group-eta-plan.md',
     bodyHtml,
     active: 'groups.html',
   });
@@ -3018,7 +3066,7 @@ async function generate() {
       fs.writeFileSync(path.join(OUTPUT_DIR, 'archive.html'), buildArchivePage(md));
     }
 
-    // Group ETA is cheap (a few thousand shadow rows); query live every cycle.
+    // Group ETA: meta + recent are live every cycle; the scorecard is cached daily.
     let groupEta = { meta: [], estimators: [], primary: null, scored: [], recent: [] };
     try {
       groupEta = await queryGroupEtaData(pool);

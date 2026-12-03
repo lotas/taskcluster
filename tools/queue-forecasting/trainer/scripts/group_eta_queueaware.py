@@ -47,6 +47,10 @@ from scripts import group_eta_inflight as inf
 Z90 = 1.2815515655446004
 MIN_SIGMA = 0.05
 QUEUE_TOL_S = 2 * 3600.0
+# Stored wait predictions before 2026-11-24 13:08Z are uncapped (one osx-m4 queue
+# reached p50 ~5 d); live caps at deadline - pending (src/live-predictor/wait-deadline-cap.js).
+# The run cache has no deadline column: approximate it as created + 24 h (TC default).
+DEADLINE_APPROX_S = 86400.0
 NAME_TOL_S = 7 * 86400.0
 UNSCHED_MODES = ("queue", "b1")
 
@@ -95,8 +99,22 @@ def extract(data_dir: Path, start: dt.date, end: dt.date, force: bool) -> None:
             print(f"[extract-runs] {d}: {len(df):,} rows in {time.time() - t:.0f}s", flush=True)
 
 
-def load_runs(data_dir: Path) -> pd.DataFrame:
+def cap_waits(runs: pd.DataFrame) -> pd.DataFrame:
+    """Clamp stored wait_p50/p90 at created + DEADLINE_APPROX_S - pending, as live does."""
+    cap = (runs["created"] + DEADLINE_APPROX_S - runs["pending"]).clip(lower=1.0)
+    has = cap.notna()
+    out = runs.copy()
+    for c in ("wait_p50_s", "wait_p90_s"):
+        out.loc[has, c] = np.fmin(out.loc[has, c], cap[has])
+    return out
+
+
+def load_runs(data_dir: Path, days=None) -> pd.DataFrame:
+    """Run cache as one frame; `days` (iterable of dates) restricts the files read."""
     files = sorted((data_dir / "runs").glob("*.parquet"))
+    if days is not None:
+        want = {d.isoformat() for d in days}
+        files = [f for f in files if f.stem in want]
     if not files:
         raise SystemExit(f"no run cache under {data_dir}/runs (run extract first)")
     parts = [pd.read_parquet(f) for f in files]
@@ -254,10 +272,37 @@ def calibrated(raw: pd.DataFrame, groups, e, factors) -> pd.DataFrame:
     return out.assign(p50=np.fmax(out["p50"].to_numpy(), ee), p90=np.fmax(out["p90"].to_numpy(), ee))
 
 
+# ------------------------------------------------------------------- live ---
+# Live shadow (scripts/group_eta_live.py, since 2026-12-02): B2q*-b1 only. Queue mode
+# lost on pinball everywhere offline, so unscheduled tasks keep the B2 history quantile.
+LIVE_MODE = "b1"
+
+
+def fit_b2q_factors(b1, cal_groups: pd.DataFrame, cal_runs: pd.DataFrame) -> dict[int, pd.DataFrame]:
+    """B2q* remaining-time factors per checkpoint, like inflight.fit_b2_factors.
+    cal_runs: run-cache rows of the calibration groups' known tasks, with int 'gid'."""
+    out = {}
+    for c in inf.CHECKPOINTS_MIN:
+        cp, ce = b2q_live(b1, cal_runs, cal_groups, None, c * 60.0, LIVE_MODE)
+        out[c] = inf.remaining_factors(cp, cal_groups, ce)
+    return out
+
+
+def predict_b2q_star(b1, factors_c: pd.DataFrame, groups: pd.DataFrame, runs_k: pd.DataFrame,
+                     c_s: float) -> pd.DataFrame:
+    """Calibrated B2q* spans from t0 (p50/p90, floored at the elapsed time) for the
+    groups with a task unresolved at tau = t_pred + c_s. groups: t0, t_pred, repo_family."""
+    raw = predict_b2q(b1, runs_k, groups, None, c_s, LIVE_MODE)
+    if raw.empty:
+        return raw
+    e = groups["t_pred"] + c_s - groups["t0"]
+    return calibrated(raw, groups, e, factors_c).dropna()
+
+
 # ------------------------------------------------------------------- eval ---
 
 def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
-             families: tuple[str, ...] | None = None) -> pd.DataFrame:
+             families: tuple[str, ...] | None = None, wait_cap: bool = True) -> pd.DataFrame:
     t = time.time()
     tasks = g.load_tasks(data_dir)
     gid_codes = {k: i for i, k in enumerate(tasks["task_group_id"].cat.categories)}
@@ -267,6 +312,8 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
     if families:
         use = use[use["repo_family"].astype(str).isin(families)]
     runs = load_runs(data_dir)
+    if wait_cap:
+        runs = cap_waits(runs)
     runs["gid"] = runs["task_group_id"].astype(str).map(gid_codes).astype("Int64")
     stream = runs.loc[runs["predicted_at"].notna(),
                       ["predicted_at", "task_queue_id", "normalized_name",
@@ -355,6 +402,8 @@ def main(argv=None) -> None:
     v.add_argument("--label", choices=g.LABEL_MODES, default="ran")
     v.add_argument("--families", default="", help="comma list; default all")
     v.add_argument("--out-dir", type=Path)
+    v.add_argument("--no-wait-cap", action="store_true",
+                   help="use stored wait predictions as-is (pre-11-24 rows are uncapped)")
     a = ap.parse_args(argv)
     data_dir = a.data_dir.expanduser()
     if a.cmd == "extract":
@@ -364,7 +413,7 @@ def main(argv=None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     days = g.parse_days(a.test_days)
     fams = tuple(x for x in a.families.split(",") if x) or None
-    P = evaluate(data_dir, days, set(g.DEFAULT_EXCLUDED), a.label, fams)
+    P = evaluate(data_dir, days, set(g.DEFAULT_EXCLUDED), a.label, fams, not a.no_wait_cap)
     P.to_parquet(out_dir / "b2q_predictions.parquet", index=False)
     write_report(out_dir / "report-b2q.md", P, days)
     print(f"[b2q] wrote {out_dir / 'report-b2q.md'}")

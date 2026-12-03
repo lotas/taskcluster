@@ -65,7 +65,7 @@ contract (05aa4eda) — it gets its own contract later (auto-research Phase 7).
 
 ### P2 — Internal shadow estimates — LIVE since 2026-11-19
 - `trainer/scripts/group_eta_live.py` (`fit`, `predict`) via `scripts/group_eta_live.sh`,
-  compose service `group-eta` (trainer image, 6g). Cron (user's crontab): fit 04:15Z daily,
+  compose service `group-eta` (trainer image, 6g). Cron (user's crontab): fit 07:15Z daily (04:15Z until 12-02: collided with the Wed walk-forward),
   predict every 10 min; log `~/qf-reports/group-eta.log`. Model + cache:
   `trainer/data/group_eta/` (gitignored). Live estimators: B0, B1c, B1c\*.
 - Table `queue_forecast_group_predictions_shadow` (PK group+estimator, retention on predicted_at).
@@ -155,6 +155,38 @@ floored at elapsed. Test 10-08..11-20; report `~/qf-group-eta/report-inflight.md
 - Kept out of the static views: §6 and groups.html (`isStaticEstimator` in src/scorer/group-eta.js), the API and the
   playground (`getGroup` filter). Scored in weekly report **§6b** on remaining time by checkpoint, next to B1c-static
   floored at elapsed (as offline). Viewer: `scripts/group_eta_show.sh 6 try 'B2*+30m'`.
+
+### B2q\* queue-aware in-flight re-estimates — offline + live shadow 2026-12-02
+Why: B2\* conditions each still-running task on its 14-day per-name offset history. macOS try offsets switch
+regime from day to day (daily median 37..667 min), so on fast days the p50 is hours too long (todo 2026-11-30).
+B2q (`scripts/group_eta_queueaware.py`) instead uses each task's own served prediction from
+`queue_forecast_run_predictions`. A running task finishes at started + D | D > elapsed, with D ~ lognormal(run
+p50/p90). A pending task finishes at pending + W | W > waited + D. A task with no run pending at tau keeps the
+B2 history quantile (mode `b1`). The group value is the max over tasks, calibrated with B2\*-style remaining-time
+factors (B2q\*).
+
+Offline, try, 10-08..11-20, label ran, remaining time (`~/qf-group-eta/b2q-cap/report-b2q.md`):
+
+| c | w2x B2q\* / B2\* | cov90 | MAE min | pin90 min |
+|---|---|---|---|---|
+| +15 | 0.646 / 0.608 | 0.875 / 0.856 | 95 / 98 | 38.2 / 43.5 |
+| +30 | 0.611 / 0.535 | 0.869 / 0.837 | 117 / 121 | 46.4 / 53.1 |
+| +60 | 0.563 / 0.465 | 0.863 / 0.813 | 158 / 165 | 66.2 / 70.8 |
+| +120 | 0.522 / 0.363 | 0.858 / 0.774 | 226 / 243 | 87.5 / 90.3 |
+
+- The eval must apply the wait deadline cap (`cap_waits`, approx. deadline = created + 24 h). Stored wait predictions
+  before 2026-11-24 13:08Z are uncapped (osx-m4 p50 up to 437k s). Uncapped, the 11-16..22 week alone made B2q's MAE
+  2x B2\*'s (`~/qf-group-eta/b2q`).
+- Wins 6/7 weeks. In 11-16..22 the MAE is still worse (206 vs 171), while cov and pinball are as good or better.
+- Mode `queue` (an unscheduled task gets its queue's latest served wait) lost on pinball in every family. Dropped.
+- By family: B2q\* is as good as or better than B2\* on autoland/central/release_beta, worse on other (pin 118 vs 81), and
+  bad on unknown (calibrated factors blow up). Live writes it for every family; read §6b per family.
+
+**Live shadow since 2026-12-02 (user OK):** `fit` also extracts the run cache for the calibration days
+(`<data-dir>/runs`, older files deleted) and stores `b2q_factors`. If this step fails, the static/B2\* fit is kept.
+`predict --b2` writes `B2q*+<c>m` rows for the same due checkpoints as B2\*, computed at tau from `B2Q_RUNS_SQL`.
+In-flight estimators are now recognized by a `+` in the name (`isStaticEstimator`, api.js, weekly §6, the B2\* due
+query), so B2q rows stay out of the static views. §6b scores both; B1c-static is counted once per checkpoint.
 
 ### G4 Label: blocked tasks — offline 2026-11-27 (not live)
 

@@ -10,6 +10,9 @@
            B2* (default on, --no-b2 to skip): also re-estimate groups at each checkpoint tau = t_pred + c
            (c in group_eta_inflight.CHECKPOINTS_MIN) that fell in (now - lookback,
            now - 120s], as estimator 'B2*+<c>m' (group_eta_inflight.py, B2*).
+           B2q* (with --b2, since 2026-12-02): same checkpoints, estimator 'B2q*+<c>m'
+           (group_eta_queueaware.py, mode b1): running/pending tasks use their served
+           run/wait prediction from queue_forecast_run_predictions.
 
 B2* rows keep the static t_pred (it defines the original graph = the label); the
 checkpoint is tau = t_pred + c from the estimator name. They are computed AT tau
@@ -37,6 +40,7 @@ import pandas as pd
 
 from scripts import group_eta_baselines as g
 from scripts import group_eta_inflight as inflight
+from scripts import group_eta_queueaware as qa
 
 MAX_DECISION_HOURS = 6
 DEFAULT_DATA_DIR = Path(os.environ.get("QF_GROUP_ETA_DIR", "data/group_eta"))
@@ -71,6 +75,25 @@ WHERE task_created >= to_timestamp(%(lo)s) AND task_created <= to_timestamp(%(hi
   AND task_group_id = ANY(%(gids)s)
 """
 
+# Runs (with their served predictions) of the due groups' tasks, for B2q*.
+B2Q_RUNS_SQL = """
+SELECT t.task_group_id, t.task_id, coalesce(t.repo_family, 'unknown') AS repo_family,
+       coalesce(t.normalized_name, '?') AS normalized_name, t.task_queue_id,
+       extract(epoch FROM t.task_created)::float8 AS created,
+       r.run_id,
+       extract(epoch FROM r.pending_at)::float8 AS pending,
+       extract(epoch FROM r.started_at)::float8 AS started,
+       extract(epoch FROM r.resolved_at)::float8 AS resolved,
+       p.wait_p50_s, p.wait_p90_s, p.run_p50_s, p.run_p90_s
+FROM queue_forecast_tasks t
+LEFT JOIN queue_forecast_task_runs r ON r.task_id = t.task_id
+LEFT JOIN queue_forecast_run_predictions p ON p.task_id = r.task_id AND p.run_id = r.run_id
+WHERE t.task_group_id = ANY(%(gids)s)
+  AND t.task_created >= to_timestamp(%(lo)s) AND t.task_created <= to_timestamp(%(hi)s)
+"""
+B2Q_RUNS_COLS = ["task_group_id", "task_id", "repo_family", "normalized_name", "task_queue_id", "created",
+                 "run_id", "pending", "started", "resolved", "wait_p50_s", "wait_p90_s", "run_p50_s", "run_p90_s"]
+
 INSERT_SQL = """
 INSERT INTO queue_forecast_group_predictions_shadow
   (t0, t_pred, p50_s, p90_s, n_known, task_group_id, estimator, repo_family, model_version)
@@ -79,6 +102,7 @@ ON CONFLICT DO NOTHING
 """
 
 B2_PREFIX = "B2*+"
+B2Q_PREFIX = "B2q*+"
 
 # Checkpoints due: static rows (any non-B2 estimator; all share t0/t_pred) whose
 # t_pred + c fell in the window and that have no B2* row for c yet. predicted_at >=
@@ -89,7 +113,7 @@ SELECT s.task_group_id, extract(epoch FROM s.t0)::float8 AS t0,
 FROM (SELECT DISTINCT ON (task_group_id) task_group_id, t0, t_pred, repo_family, n_known
       FROM queue_forecast_group_predictions_shadow
       WHERE predicted_at > now() - make_interval(mins => %(lookback)s + %(max_c)s)
-        AND left(estimator, 4) <> 'B2*+'
+        AND strpos(estimator, '+') = 0  -- static rows only (in-flight names are '<est>+<c>m')
       ORDER BY task_group_id, predicted_at) s
 CROSS JOIN unnest(%(checkpoints)s::int[]) AS c(c_min)
 WHERE s.t_pred + make_interval(mins => c.c_min) >  now() - make_interval(mins => %(lookback)s)
@@ -147,6 +171,13 @@ def fit(data_dir: Path, excluded: set[dt.date]) -> None:
     cal_days = sorted(tr["day"].unique())[-g.CAL_DAYS:]
     cal = tr[tr["day"].isin(cal_days)]
     model["b2_factors"] = inflight.fit_b2_factors(model["b1_full"], cal, known[known["gid"].isin(cal.index)])
+    # B2q*: same calibration groups, from the per-run cache. A failure here must not
+    # cost the static/B2* fit, so predict just skips B2q* (no b2q_factors).
+    try:
+        gid_codes = {k: i for i, k in enumerate(tasks["task_group_id"].cat.categories)}
+        model["b2q_factors"] = fit_b2q(data_dir, model["b1_full"], cal, gid_codes, cal_days, yday)
+    except Exception as e:  # noqa: BLE001
+        print(f"[group-eta fit] B2q* factors failed, B2q* skipped until next fit: {e!r}", flush=True)
     model["version"] = f"edgefree-v1-{today.isoformat()}"
     tmp = data_dir / "live_model.pkl.tmp"
     with open(tmp, "wb") as f:
@@ -154,6 +185,23 @@ def fit(data_dir: Path, excluded: set[dt.date]) -> None:
     tmp.rename(data_dir / "live_model.pkl")
     write_json(model, data_dir)
     print(f"[group-eta fit] {model['version']}: {len(tr):,} training groups, {time.time() - t:.0f}s", flush=True)
+
+
+def fit_b2q(data_dir: Path, b1, cal: pd.DataFrame, gid_codes: dict, cal_days, yday: dt.date) -> dict:
+    """Extract the run cache for the calibration days (yesterday re-extracted, it was
+    partial), drop older files, fit B2q* factors (mirrors group_eta_queueaware.evaluate)."""
+    first = dt.date.fromisoformat(str(min(cal_days))[:10])
+    qa.extract(data_dir, first, yday - dt.timedelta(days=1), force=False)
+    qa.extract(data_dir, yday, yday, force=True)
+    for f in (data_dir / "runs").glob("*.parquet"):
+        if f.stem < first.isoformat():
+            f.unlink()
+    runs = qa.load_runs(data_dir, g._days(first, yday))
+    runs["gid"] = runs["task_group_id"].astype(str).map(gid_codes).astype("Int64")
+    runs = runs[runs["gid"].isin(cal.index)]
+    runs = runs[runs["created"].to_numpy() <= runs["gid"].map(cal["t_pred"]).to_numpy()]  # original graph
+    runs["gid"] = runs["gid"].astype(int)
+    return qa.fit_b2q_factors(b1, cal, runs)
 
 
 def predict(data_dir: Path, lookback_min: int, estimators: list[str], b2: bool = False) -> None:
@@ -226,6 +274,39 @@ def predict_inflight(conn, model: dict, lookback_min: int) -> None:
     conn.commit()
     print(f"[group-eta predict] B2*: {len(due)} checkpoints due, {len(rows)} rows "
           f"(others had no running task at tau)", flush=True)
+    if "b2q_factors" not in model:
+        print(f"[group-eta predict] B2q*: model {model['version']} has no b2q_factors, skipped", flush=True)
+        return
+    runs = pd.DataFrame(conn.execute(B2Q_RUNS_SQL, {"gids": hdr.index.tolist(), "lo": float(hdr["t0"].min()),
+                                                    "hi": float(hdr["t_pred"].max())}).fetchall(),
+                        columns=B2Q_RUNS_COLS)
+    qrows = b2q_rows(model, due, runs)
+    with conn.cursor() as cur:
+        cur.executemany(INSERT_SQL, qrows)
+    conn.commit()
+    print(f"[group-eta predict] B2q*: {len(qrows)} rows", flush=True)
+
+
+def b2q_rows(model: dict, due: pd.DataFrame, runs: pd.DataFrame) -> list[tuple]:
+    """B2q* insert rows for the due checkpoints. runs: B2Q_RUNS_SQL rows."""
+    groups = due.drop_duplicates("task_group_id").set_index("task_group_id")[["t0", "t_pred", "repo_family", "n_known"]]
+    r = runs.merge(groups[["t0", "t_pred"]], left_on="task_group_id", right_index=True)
+    r = r[(r["created"] >= r["t0"]) & (r["created"] <= r["t_pred"])].drop(columns=["t0", "t_pred"])
+    r = r.assign(gid=r["task_group_id"])
+    rows = []
+    for c, d in due.groupby("c_min"):
+        c = int(c)
+        fac = model["b2q_factors"].get(c)
+        if fac is None:
+            continue
+        gids = d["task_group_id"].unique()
+        gg = groups.loc[gids]
+        p = qa.predict_b2q_star(model["b1_full"], fac, gg, r[r["gid"].isin(gids)], c * 60.0)
+        for gid, pr in p.iterrows():
+            h = gg.loc[gid]
+            rows.append((float(h["t0"]), float(h["t_pred"]), float(pr["p50"]), float(pr["p90"]), int(h["n_known"]),
+                         gid, f"{B2Q_PREFIX}{c}m", h["repo_family"], model["version"]))
+    return rows
 
 
 def b2_frames(due: pd.DataFrame, tasks: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -347,7 +428,7 @@ def main(argv=None) -> None:
     p.add_argument("--estimators", default="B0,B1c,B1c*")
     # On since 2026-11-26 (G3 live shadow); --no-b2 to skip.
     p.add_argument("--b2", action=argparse.BooleanOptionalAction, default=True,
-                   help="also write B2* in-flight re-estimates (estimators 'B2*+<c>m')")
+                   help="also write in-flight re-estimates (estimators 'B2*+<c>m' and 'B2q*+<c>m')")
     a = ap.parse_args(argv)
     if a.cmd == "fit":
         fit(a.data_dir.expanduser(), set(g.DEFAULT_EXCLUDED))

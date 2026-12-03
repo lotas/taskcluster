@@ -156,7 +156,7 @@ WITH pg AS (
   SELECT DISTINCT task_group_id, t0, t_pred
   FROM queue_forecast_group_predictions_shadow
   WHERE t_pred >= :since::timestamptz AND t_pred < now() - interval '1 day'
-    AND left(estimator, 4) <> 'B2*+'
+    AND strpos(estimator, '+') = 0
 ), lab AS (
   SELECT pg.task_group_id,
          extract(epoch FROM max(r.resolved_at) FILTER (WHERE (r.run_id = 0 AND r.started_at IS NULL AND r.reason_resolved = 'deadline-exceeded' AND r.pending_at = r.resolved_at) IS NOT TRUE) - pg.t0) AS span,
@@ -171,7 +171,7 @@ WITH pg AS (
   SELECT p.repo_family, p.estimator, l.span AS y, p.p50_s AS p50, p.p90_s AS p90
   FROM queue_forecast_group_predictions_shadow p
   JOIN lab l USING (task_group_id)
-  WHERE NOT l.incomplete AND l.span > 0 AND left(p.estimator, 4) <> 'B2*+'
+  WHERE NOT l.incomplete AND l.span > 0 AND strpos(p.estimator, '+') = 0
 )
 SELECT repo_family, estimator, count(*) AS n,
        round((percentile_cont(0.5) WITHIN GROUP (ORDER BY y) / 60)::numeric, 1) AS med_span_min,
@@ -182,15 +182,17 @@ SELECT repo_family, estimator, count(*) AS n,
 FROM s GROUP BY 1, 2 ORDER BY 1, 2;
 
 \echo
-\echo '## 6b. B2* in-flight re-estimates (group-eta-plan.md B2), groups predicted since' :since
-\echo 'estimator B2*+<c>m = re-estimate at tau = t_pred + c for groups still running at tau; t_pred column = static t_pred.'
+\echo '## 6b. In-flight re-estimates B2* / B2q* (group-eta-plan.md B2), groups predicted since' :since
+\echo 'estimator <est>+<c>m = re-estimate at tau = t_pred + c for groups still running at tau; t_pred column = static t_pred.'
+\echo 'B2q* (live since 2026-12-02): running/pending tasks use their served run/wait prediction; offline try w2x 0.52-0.65, cov90 ~0.87.'
 \echo 'scored on REMAINING time R = span - e (e = tau - t0), floors 60 s; B1c-static = the t_pred B1c estimate floored at e.'
 \echo 'offline try (10-08..11-20): B2* cov90 ~0.87, w2x 0.46-0.56; static w2x 0.49 -> 0.16 by +120m.'
 WITH b AS (
   SELECT task_group_id, repo_family, t0, t_pred, p50_s, p90_s,
-         substring(estimator FROM '^B2\*\+([0-9]+)m$')::int AS c_min
+         substring(estimator FROM '^(B2q?\*)\+') AS est,
+         substring(estimator FROM '^B2q?\*\+([0-9]+)m$')::int AS c_min
   FROM queue_forecast_group_predictions_shadow
-  WHERE left(estimator, 4) = 'B2*+'
+  WHERE estimator ~ '^B2q?\*\+[0-9]+m$'
     AND t_pred >= :since::timestamptz AND t_pred < now() - interval '1 day'
 ), pg AS (
   SELECT DISTINCT task_group_id, t0, t_pred FROM b
@@ -214,9 +216,11 @@ WITH b AS (
   CROSS JOIN LATERAL (SELECT b.c_min * 60 + extract(epoch FROM b.t_pred - b.t0) AS e) e
   LEFT JOIN queue_forecast_group_predictions_shadow st
     ON st.task_group_id = b.task_group_id AND st.estimator = 'B1c'
-  CROSS JOIN LATERAL (VALUES ('B2*', b.p50_s, b.p90_s),
+  CROSS JOIN LATERAL (VALUES (b.est, b.p50_s, b.p90_s),
                              ('B1c-static', greatest(st.p50_s, e.e), greatest(st.p90_s, e.e))) v(estimator, p50, p90)
+  -- B1c-static once per (group, checkpoint): take it from the B2* row only.
   WHERE NOT l.incomplete AND l.span > 0 AND v.p50 IS NOT NULL
+    AND (v.estimator <> 'B1c-static' OR b.est = 'B2*')
 )
 SELECT repo_family, c_min, estimator, count(*) AS n,
        round((percentile_cont(0.5) WITHIN GROUP (ORDER BY y) / 60)::numeric, 1) AS med_remaining_min,

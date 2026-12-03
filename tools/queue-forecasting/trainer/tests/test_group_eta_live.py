@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import pandas as pd
 
 from scripts import group_eta_baselines as g
@@ -108,3 +109,50 @@ def test_b2_star_live_matches_offline_helper():
     groups, known = live.b2_frames(due, tasks)
     ref = inflight.predict_b2_star(model["b1_full"], model["b2_factors"][30], groups, known, 1800.0)
     assert (row[2], row[3]) == (ref.at["R", "p50"], ref.at["R", "p90"])
+
+
+def _b2q_model():
+    model = _b2_model()
+    unit = pd.DataFrame({"n": [100], "f50": [1.0], "f90": [1.0]}, index=["__global__"])
+    model["b2q_factors"] = {c: unit for c in inflight.CHECKPOINTS_MIN}
+    return model
+
+
+def _b2q_runs():
+    """B2Q_RUNS_SQL-shaped rows (plain strings, float run_id). R: task0 still running at
+    +15 min (started 200, run p50/p90 3000/6000 s); D: everything resolved by 900 s."""
+    nan = np.nan
+    rows = []
+    for gid in ("R", "D"):
+        rows.append((gid, f"{gid}-dec", "try", "decision", "Q", 0.0, 0.0, 0.0, 10.0, 100.0, 5, 10, 90, 100))
+        for i in range(5):
+            running = gid == "R" and i == 0
+            rows.append((gid, f"{gid}-t{i}", "try", f"task{i}", "Q", 60.0, 0.0, 100.0, 200.0,
+                         nan if running else 700.0, 50, 100, 3000 if running else 500, 6000 if running else 900))
+    return pd.DataFrame(rows, columns=live.B2Q_RUNS_COLS)
+
+
+def test_b2q_rows_running_task_uses_its_served_run_prediction():
+    from scripts import group_eta_queueaware as qa
+    model = _b2q_model()
+    t0, t_pred = 0.0, 220.0
+    due = pd.DataFrame({"task_group_id": ["R", "R", "D"], "t0": t0, "t_pred": t_pred,
+                        "repo_family": "try", "n_known": 6, "c_min": [15, 60, 15]})
+    out = live.b2q_rows(model, due, _b2q_runs())
+    by_est = {r[6]: r for r in out}
+    assert set(by_est) == {"B2q*+15m", "B2q*+60m"}  # D has nothing unresolved at +15
+    assert all(r[5] == "R" and r[1] == t_pred and r[4] == 6 for r in out)
+    tau = t_pred + 900.0
+    want = 200.0 + qa.lognormal_cond_q(3000.0, 6000.0, tau - 200.0, 0.5)  # factor 1: raw conditional
+    assert by_est["B2q*+15m"][2] == pytest.approx(want - t0)
+    for c in (15, 60):
+        _, _, p50, p90, *_ = by_est[f"B2q*+{c}m"]
+        assert t_pred + c * 60 - t0 <= p50 <= p90
+
+
+def test_b2q_rows_skipped_checkpoint_without_factors():
+    model = _b2q_model()
+    model["b2q_factors"] = {15: model["b2q_factors"][15]}
+    due = pd.DataFrame({"task_group_id": ["R"], "t0": 0.0, "t_pred": 220.0, "repo_family": "try",
+                        "n_known": 6, "c_min": [60]})
+    assert live.b2q_rows(model, due, _b2q_runs()) == []
