@@ -71,3 +71,24 @@ def test_remaining_factors_calibrate_remaining_time():
     assert np.mean(R <= out["p90"] - e) == pytest.approx(0.9, abs=0.01)
     assert np.median(R / (out["p50"] - e)) == pytest.approx(1.0, abs=0.02)
     assert (out["p90"] >= out["p50"]).all()
+
+
+def test_predict_b2_blocked_aware_drops_blocked_tasks():
+    model = _model()
+    groups = pd.DataFrame({"t_pred": [100.0, 100.0], "t0": [0.0, 0.0]}, index=[1, 2])
+    known = pd.DataFrame({
+        "gid": [1, 1, 2, 2],
+        "repo_family": pd.Categorical(["try"] * 4),
+        "normalized_name": pd.Categorical(["fast", "slow", "fast", "slow"]),
+        "t0": [0.0] * 4,
+        # both groups: the slow task never ran and expires at its deadline (86400)
+        "last_resolved": [250.0, 86400.0, 250.0, 86400.0],
+        "first_pending": [10.0, 86400.0, 10.0, 86400.0],
+        # group 1: blocked since 150 (known at tau 300); group 2: only from 1000 (after tau)
+        "blocked_from": [np.nan, 150.0, np.nan, 1000.0],
+    })
+    off = b2.predict_b2(model, known, groups, c_s=200.0)
+    assert list(off.index) == [1, 2]
+    on = b2.predict_b2(model, known, groups, c_s=200.0, blocked_aware=True)
+    assert list(on.index) == [2]        # group 1 has nothing left running
+    assert on.loc[2, "p50"] == pytest.approx(off.loc[2, "p50"])

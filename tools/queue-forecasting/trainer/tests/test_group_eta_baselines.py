@@ -245,3 +245,41 @@ def test_label_ran_ignores_blocked_tasks_for_end_and_offsets():
 def test_build_groups_rejects_unknown_label():
     with pytest.raises(ValueError):
         g.build_groups(_tasks(_group("Z", DAY0 + 10)), DAY0 + 10 * 86400, set(), label="nope")
+
+
+def _extract_rows(rows):
+    cols = ["task_id", "requires", "dependencies", "n_runs", "n_unresolved",
+            "first_pending", "last_resolved", "last_reason"]
+    df = pd.DataFrame(rows, columns=cols)
+    df["last_reason"] = df["last_reason"].astype("category")
+    return df
+
+
+def test_blocked_from_direct_transitive_and_retry_reasons():
+    df = _extract_rows([
+        # build failed at t=100; sign depends on it (no run); test depends on sign (no run)
+        ("build", "all-completed", ["dec"], 1, 0, 10.0, 100.0, "failed"),
+        ("sign", "all-completed", ["build"], 0, 0, np.nan, np.nan, None),
+        ("test", "all-completed", ["sign", "tool"], 0, 0, np.nan, np.nan, None),
+        ("tool", "all-completed", [], 1, 0, 5.0, 50.0, "completed"),
+        # worker-shutdown is retried: not a failure
+        ("flaky", "all-completed", ["dec"], 1, 0, 10.0, 60.0, "worker-shutdown"),
+        ("after_flaky", "all-completed", ["flaky"], 0, 0, np.nan, np.nan, None),
+        # all-resolved runs anyway
+        ("summary", "all-resolved", ["build"], 0, 0, np.nan, np.nan, None),
+        # expired at its deadline (never ran): blocked from its dep's failure time
+        ("expired", "all-completed", ["build"], 1, 0, 86400.0, 86400.0, "deadline-exceeded"),
+        # ran despite a failed dep (dep was rerun later, final = failed here): not a candidate
+        ("ran", "all-completed", ["build"], 1, 0, 200.0, 300.0, "completed"),
+    ])
+    bf = pd.Series(g.blocked_from(df).to_numpy(), index=df["task_id"])
+    assert bf["sign"] == 100.0
+    assert bf["test"] == 100.0          # transitive through sign
+    assert bf["expired"] == 100.0
+    for t in ("build", "tool", "flaky", "after_flaky", "summary", "ran"):
+        assert np.isnan(bf[t]), t
+
+
+def test_blocked_from_no_candidates():
+    df = _extract_rows([("a", "all-completed", [], 1, 0, 1.0, 2.0, "completed")])
+    assert g.blocked_from(df).isna().all()

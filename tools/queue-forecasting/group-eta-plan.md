@@ -242,6 +242,38 @@ Open: (1) B2* under-coverage on the clean label (above); (2) live blocked-task d
 blocked task has no run, so B2* and the API count it as running and a group with a failed task stays "running"
 for up to ~24h. Fix: no-run task + failed dependency (from `dependencies`) = blocked.
 
+#### G4 (c) live blocked-task detection — 2026-12-04
+
+Rule (same everywhere): a task is **blocked** when it has no run yet, `requires = all-completed` (99.7% of
+tasks; `all-resolved` tasks run anyway), and a dependency's latest run ended with a final non-completed
+reason, or that dependency is itself blocked (transitive). Retried reasons are `completed`, `worker-shutdown`,
+`claim-expired` and `intermittent-task`: on 12-03 12:00-13:00Z every `worker-shutdown`, `claim-expired` and
+`intermittent-task` run had a next run. Final reasons are `failed` (4/676 rerun by hand), `canceled`,
+`deadline-exceeded`, `malformed-payload` and `internal-error`.
+
+Sequencing (user decision 12-04): the API and show script now. B2*/B2q* predict and fit switch only after the
+first B2q shadow read (~12-08), so that read has no break in the middle.
+
+- **API live 12-04 (api restarted):** `src/api.js` `GROUP_SUMMARY_SQL` is a recursive CTE over the group's
+  tasks. `orig_unresolved` leaves blocked tasks out, so the original graph is `done` once only blocked tasks
+  remain, and the finish is unchanged (label `ran`). New field `originalGraph.blockedTasks`. Cost: 134 ms warm,
+  ~2 s cold on a 7.6k-task group (old query 113 ms). Impact: of 1,473 groups predicted 2-20h before 12-04
+  ~12:30Z, 57 had blocked tasks and 52 flipped running -> done (try 29, other 11, autoland 8, central 3).
+  Example ZszgG4wGQ4C3sCfg9GTPFQ: build-win64/debug failed, 24 blocked, done 12-03 18:59Z instead of
+  `running` until the ~12-04 16:35Z deadline.
+- `scripts/group_eta_show.sh`: same CTE. Over 20h of try groups, 36 got an actual (33 in, 3 LATE).
+- **Offline (not live):** the extract adds `blocked_from` per task: the earliest failure time along its
+  dependency chain (computed in Python at extract time, then `task_id`/`dependencies` are dropped). It uses
+  final resolutions and does not propagate across extract-day boundaries. On 11-24: 12,767 tasks have
+  `blocked_from` vs 12,875 never-ran expired (`blocked_mask`). `group_eta_inflight.py --blocked-aware`
+  (default off; `predict_b2`/`fit_b2_factors` take `blocked_aware`) treats tasks with `blocked_from <= tau` and
+  no run by tau as not running. The live fit extracts the new column from 12-05, but nothing reads it until
+  the switch.
+- Live B2 switch (after ~12-08): `B2_TASKS_SQL`/`B2Q_RUNS_SQL` need the blocked flag at predict time (the
+  API CTE), `b2_frames` drops blocked tasks, the fit passes `blocked_aware=True`, and the live day cache is
+  re-extracted (force) so the cal days carry `blocked_from`. Groups with only blocked tasks left then get no
+  B2 rows (27/209 try+other groups at +120m on a 12-03 sample).
+
 ## Status and next steps (handoff 2026-11-20)
 
 Nothing long-running is in flight; everything is committed (HEAD 97a694eb7f).

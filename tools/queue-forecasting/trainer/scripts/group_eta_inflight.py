@@ -66,13 +66,20 @@ def conditional_quantiles(F: np.ndarray, e: np.ndarray, q: float) -> np.ndarray:
     return out
 
 
-def predict_b2(model, known: pd.DataFrame, groups: pd.DataFrame, c_s: float) -> pd.DataFrame:
+def predict_b2(model, known: pd.DataFrame, groups: pd.DataFrame, c_s: float,
+               blocked_aware: bool = False) -> pd.DataFrame:
     """B2 at tau = t_pred + c_s for each group. known: one row per known task with
     gid, repo_family, normalized_name, t0, last_resolved. Returns p50/p90 spans
-    (from t0) indexed by gid, only for groups with >= 1 task running at tau."""
+    (from t0) indexed by gid, only for groups with >= 1 task running at tau.
+
+    blocked_aware (G4 c, off by default and in live until switched): tasks blocked at
+    tau (blocked_from <= tau and no run yet: first_pending missing or > tau) are not
+    running; they won't run before their deadline."""
     kidx, CDF, q = _cdf_stack(model)
     tau = known["gid"].map(groups["t_pred"]).to_numpy() + c_s
     running = known["last_resolved"].to_numpy() > tau
+    if blocked_aware:
+        running &= ~blocked_at(known, tau)
     rk = g._resolve_keys(model, known)
     have = rk.isin(kidx.keys()).to_numpy()
     sel = running & have
@@ -89,6 +96,14 @@ def predict_b2(model, known: pd.DataFrame, groups: pd.DataFrame, c_s: float) -> 
             vals[sl] = conditional_quantiles(CDF[rows[sl]], e[sl], qq)
         out[name] = vals
     return pd.DataFrame(out).groupby("gid").max()
+
+
+def blocked_at(known: pd.DataFrame, tau: np.ndarray) -> np.ndarray:
+    """Tasks blocked at tau: blocked_from <= tau and no run pending by tau."""
+    bf = known["blocked_from"].to_numpy(dtype=float)
+    fp = known["first_pending"].to_numpy(dtype=float)
+    with np.errstate(invalid="ignore"):
+        return (bf <= tau) & ~(fp <= tau)
 
 
 def remaining_factors(pred: pd.DataFrame, groups: pd.DataFrame, e: pd.Series) -> pd.DataFrame:
@@ -112,16 +127,18 @@ def apply_remaining_factors(pred: pd.DataFrame, groups: pd.DataFrame, e: pd.Seri
     return pd.DataFrame({"p50": ee + r50, "p90": ee + np.fmax(r90, r50)}, index=pred.index)
 
 
-def b2_live(model, known: pd.DataFrame, groups: pd.DataFrame, c_s: float):
+def b2_live(model, known: pd.DataFrame, groups: pd.DataFrame, c_s: float, blocked_aware: bool = False):
     """(B2 predictions, elapsed) for the groups still running at t_pred + c_s."""
     tau = groups["t_pred"] + c_s
     e = tau - groups["t0"]
     live = groups.index[(groups["end"] > tau).to_numpy()]
-    pred = predict_b2(model, known[known["gid"].isin(live)], groups, c_s).reindex(live).dropna()
+    pred = predict_b2(model, known[known["gid"].isin(live)], groups, c_s,
+                      blocked_aware).reindex(live).dropna()
     return pred, e
 
 
-def fit_b2_factors(b1, cal_groups: pd.DataFrame, cal_known: pd.DataFrame) -> dict[int, pd.DataFrame]:
+def fit_b2_factors(b1, cal_groups: pd.DataFrame, cal_known: pd.DataFrame,
+                   blocked_aware: bool = False) -> dict[int, pd.DataFrame]:
     """B2* remaining-time factors per checkpoint (minutes -> per-family frame).
 
     cal_groups: completed groups (t0, t_pred, end, span, repo_family); cal_known: their
@@ -129,16 +146,17 @@ def fit_b2_factors(b1, cal_groups: pd.DataFrame, cal_known: pd.DataFrame) -> dic
     as prediction (in-sample on the calibration days, as in the offline eval)."""
     out = {}
     for c in CHECKPOINTS_MIN:
-        cp, ce = b2_live(b1, cal_known, cal_groups, c * 60.0)
+        cp, ce = b2_live(b1, cal_known, cal_groups, c * 60.0, blocked_aware)
         out[c] = remaining_factors(cp, cal_groups, ce)
     return out
 
 
-def predict_b2_star(b1, factors: pd.DataFrame, groups: pd.DataFrame, known: pd.DataFrame, c_s: float) -> pd.DataFrame:
+def predict_b2_star(b1, factors: pd.DataFrame, groups: pd.DataFrame, known: pd.DataFrame, c_s: float,
+                    blocked_aware: bool = False) -> pd.DataFrame:
     """B2* spans (from t0), floored at elapsed, for groups with >= 1 task running at
     tau = t_pred + c_s. groups: t0, t_pred, repo_family (indexed by gid). known: gid,
     repo_family, normalized_name, t0, last_resolved (inf = not resolved yet)."""
-    raw = predict_b2(b1, known, groups, c_s).dropna()
+    raw = predict_b2(b1, known, groups, c_s, blocked_aware).dropna()
     if raw.empty:
         return raw
     e = groups["t_pred"] + c_s - groups["t0"]
@@ -147,9 +165,11 @@ def predict_b2_star(b1, factors: pd.DataFrame, groups: pd.DataFrame, known: pd.D
     return out.assign(p50=np.fmax(out["p50"].to_numpy(), ee), p90=np.fmax(out["p90"].to_numpy(), ee))
 
 
-def evaluate(data_dir: Path, test_days, excluded, label: str = "ran") -> pd.DataFrame:
+def evaluate(data_dir: Path, test_days, excluded, label: str = "ran", blocked_aware: bool = False) -> pd.DataFrame:
     t = time.time()
     tasks = g.load_tasks(data_dir)
+    if blocked_aware and "blocked_from" not in tasks:
+        raise SystemExit("--blocked-aware needs a cache extracted with blocked_from (re-extract with --force)")
     groups, known = g.build_groups(tasks, tasks["created"].max(), excluded, label)
     del tasks
     use = groups[groups["usable"]]
@@ -170,7 +190,7 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran") -> pd.Data
         tk = known[known["gid"].isin(test.index)]
         static, _ = g.predict_b1(model, tk)
         static = static.reindex(test.index)
-        factors = fit_b2_factors(model, cal, ck)
+        factors = fit_b2_factors(model, cal, ck, blocked_aware)
         for c in CHECKPOINTS_MIN:
             c_s = c * 60.0
             tau = test["t_pred"] + c_s
@@ -178,8 +198,9 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran") -> pd.Data
             live = test.index[(test["end"] > tau).to_numpy()]
             if len(live) == 0:
                 continue
-            b2 = predict_b2(model, tk[tk["gid"].isin(live)], test, c_s).reindex(live)
-            b2s = predict_b2_star(model, factors[c], test, tk[tk["gid"].isin(live)], c_s).reindex(live)
+            b2 = predict_b2(model, tk[tk["gid"].isin(live)], test, c_s, blocked_aware).reindex(live)
+            b2s = predict_b2_star(model, factors[c], test, tk[tk["gid"].isin(live)], c_s,
+                                  blocked_aware).reindex(live)
             base = pd.DataFrame({"day": d, "gid": live, "c_min": c,
                                  "repo_family": test.loc[live, "repo_family"].astype(str).to_numpy(),
                                  "n_known": test.loc[live, "n_known"].to_numpy(),
@@ -234,12 +255,14 @@ def main(argv=None) -> None:
     ap.add_argument("--label", choices=g.LABEL_MODES, default="ran",
                     help="'ran': blocked (never-ran, deadline-exceeded) tasks don't set the group end")
     ap.add_argument("--out-dir", type=Path, help="report/predictions dir (default: --data-dir)")
+    ap.add_argument("--blocked-aware", action="store_true",
+                    help="tasks blocked at tau (a dependency failed) don't count as running (needs blocked_from)")
     a = ap.parse_args(argv)
     data_dir = a.data_dir.expanduser()
     out_dir = a.out_dir.expanduser() if a.out_dir else data_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     days = g.parse_days(a.test_days)
-    P = evaluate(data_dir, days, set(g.DEFAULT_EXCLUDED), a.label)
+    P = evaluate(data_dir, days, set(g.DEFAULT_EXCLUDED), a.label, a.blocked_aware)
     P.to_parquet(out_dir / "inflight_predictions.parquet", index=False)
     write_report(out_dir / "report-inflight.md", P, days)
     print(f"[inflight] wrote {out_dir / 'report-inflight.md'}")

@@ -74,6 +74,7 @@ SELECT t.task_group_id,
        extract(epoch FROM t.task_created)::float8 AS created,
        (t.task_id = t.task_group_id) AS is_gid,
        t.dependency_count,
+       t.task_id, t.requires, t.dependencies,
        r.n_runs, r.n_unresolved, r.first_pending, r.last_resolved, r.last_reason
 FROM queue_forecast_tasks t
 LEFT JOIN LATERAL (
@@ -114,6 +115,8 @@ def extract(data_dir: Path, start: dt.date, end: dt.date, force: bool) -> None:
                 cur.execute(EXTRACT_SQL, (d, d + dt.timedelta(days=1)))
                 cols = [c.name for c in cur.description]
                 df = pd.DataFrame(cur.fetchall(), columns=cols)
+            df["blocked_from"] = blocked_from(df)
+            df = df.drop(columns=["task_id", "requires", "dependencies"])
             for c in ("task_group_id", "repo_family", "normalized_name", "last_reason"):
                 df[c] = df[c].astype("category")
             tmp = path.with_suffix(".tmp")
@@ -134,6 +137,48 @@ def load_tasks(data_dir: Path) -> pd.DataFrame:
         for p in parts:
             p[c] = pd.Categorical(p[c].astype(object), categories=cats)
     return pd.concat(parts, ignore_index=True)
+
+
+# Resolution reasons Taskcluster retries automatically (observed 2026-12-03: every such run
+# has a next run). Any other resolved reason on a task's last run is final. Same list as
+# src/api.js RETRIED_REASONS.
+RETRIED_REASONS = ("completed", "worker-shutdown", "claim-expired", "intermittent-task")
+
+
+def blocked_from(df: pd.DataFrame) -> pd.Series:
+    """Per task: the earliest time it was known to be blocked, else NaN (G4 c, 2026-12-04).
+
+    df: one extract day with task_id, requires, dependencies (list), n_runs, n_unresolved,
+    last_resolved, last_reason, first_pending. A task is blocked when it never ran (no run,
+    or only the deadline-exceeded exception run, blocked_mask), requires all-completed, and a
+    dependency failed (final non-retried reason on its last run) or is itself blocked. The time
+    is the dependency's failure time (min over chains). Same rule as live
+    src/api.js GROUP_SUMMARY_SQL, except it uses each task's final resolution, so a failed
+    dependency that was later rerun and completed doesn't count. Dependencies outside the
+    day's extract are unknown (no propagation)."""
+    ids = df["task_id"].astype(str).to_numpy()
+    never_ran = (df["n_runs"].fillna(0) == 0) | blocked_mask(df)
+    reason = df["last_reason"].astype(object)
+    failed = ((df["n_runs"].fillna(0) > 0) & (df["n_unresolved"].fillna(0) == 0)
+              & reason.notna() & ~reason.isin(RETRIED_REASONS))
+    cand = never_ran & (df["requires"].astype(object) == "all-completed")
+    # bad time: failure time for failed tasks (incl. blocked tasks that expired at the deadline)
+    bad = pd.Series(np.where(failed, df["last_resolved"], np.inf), index=ids, dtype=float)
+    edges = pd.DataFrame({"task": ids[cand.to_numpy()],
+                          "dep": df.loc[cand, "dependencies"].to_numpy()}).explode("dep").dropna()
+    out = pd.Series(np.inf, index=ids, dtype=float)
+    if edges.empty:
+        return pd.Series(np.nan, index=df.index)
+    for _ in range(100):  # chain depth; stops at the fixpoint
+        via = edges["dep"].map(bad).fillna(np.inf).groupby(edges["task"].to_numpy()).min()
+        new = np.fmin(out.reindex(via.index).to_numpy(), via.to_numpy())
+        changed = new < out.reindex(via.index).to_numpy()
+        if not changed.any():
+            break
+        out.loc[via.index] = new
+        bad.loc[via.index] = np.fmin(bad.reindex(via.index).to_numpy(), new)
+    res = out.to_numpy()
+    return pd.Series(np.where(np.isfinite(res) & cand.to_numpy(), res, np.nan), index=df.index)
 
 
 def blocked_mask(tasks: pd.DataFrame) -> pd.Series:

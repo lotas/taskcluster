@@ -107,6 +107,50 @@ const RUN_COLUMNS = `
   s.wait_p50_s AS sh_wait_p50_s, s.wait_p90_s AS sh_wait_p90_s,
   s.wait_model_version AS sh_wait_model_version`;
 
+// Resolution reasons Taskcluster retries automatically (observed: 100% get a next run).
+// Any other resolved reason on a task's latest run is final (failed, canceled,
+// deadline-exceeded, malformed-payload, internal-error, ...).
+export const RETRIED_REASONS = ['completed', 'worker-shutdown', 'claim-expired', 'intermittent-task'];
+
+// Group status, $1 = task_group_id, $2 = t_pred (original graph = created <= $2).
+// Blocked (G4 c, 2026-12-04): a task with no run yet, requires all-completed, and a dependency
+// whose latest run ended with a final non-completed reason or that is itself blocked. It won't run
+// before its deadline (~24h), so it doesn't hold the original graph open. Blocked tasks that already
+// expired (never ran, deadline-exceeded) don't set the finish (label 'ran', 2026-11-27).
+const GROUP_SUMMARY_SQL = `
+  WITH RECURSIVE gt AS (
+    SELECT t.task_id, t.task_created, t.requires, t.dependencies,
+           r.run_id, r.started_at, r.pending_at, r.resolved_at, r.reason_resolved
+    FROM queue_forecast_tasks t
+    LEFT JOIN LATERAL (
+      SELECT run_id, started_at, pending_at, resolved_at, reason_resolved FROM queue_forecast_task_runs r
+      WHERE r.task_id = t.task_id ORDER BY run_id DESC LIMIT 1
+    ) r ON true
+    WHERE t.task_group_id = $1
+  ), edges AS (
+    SELECT gt.task_id, d.dep FROM gt CROSS JOIN LATERAL unnest(gt.dependencies) AS d(dep)
+    WHERE gt.run_id IS NULL AND gt.requires = 'all-completed'
+  ), bad AS (
+    SELECT task_id FROM gt
+    WHERE resolved_at IS NOT NULL AND reason_resolved <> ALL ('{${RETRIED_REASONS.join(',')}}'::text[])
+    UNION
+    SELECT e.task_id FROM edges e JOIN bad b ON b.task_id = e.dep
+  ), x AS (
+    SELECT gt.*, (gt.run_id IS NULL AND b.task_id IS NOT NULL) AS blocked
+    FROM gt LEFT JOIN bad b USING (task_id)
+  )
+  SELECT count(*)::int AS n_tasks,
+         min(task_created) AS first_created,
+         max(task_created) AS last_created,
+         count(*) FILTER (WHERE resolved_at IS NOT NULL)::int AS n_resolved,
+         max(resolved_at) AS last_resolved,
+         count(*) FILTER (WHERE task_created <= $2)::int AS orig_n,
+         count(*) FILTER (WHERE task_created <= $2 AND resolved_at IS NULL AND NOT blocked)::int AS orig_unresolved,
+         count(*) FILTER (WHERE task_created <= $2 AND blocked)::int AS orig_blocked,
+         max(resolved_at) FILTER (WHERE task_created <= $2
+                                    AND (run_id = 0 AND started_at IS NULL AND reason_resolved = 'deadline-exceeded' AND pending_at = resolved_at) IS NOT TRUE) AS orig_last_resolved
+  FROM x`;
+
 export async function getTask(pool, taskId) {
   const t = await pool.query(`
     SELECT task_id, task_group_id, task_queue_id, scheduler_id, project_id,
@@ -163,23 +207,7 @@ export async function getGroup(pool, taskGroupId) {
     ORDER BY estimator`, [taskGroupId, INFLIGHT_MARKER]);
   const tPred = est.rows.length ? est.rows[0].t_pred : null;
 
-  const summary = await pool.query(`
-    SELECT count(*)::int AS n_tasks,
-           min(t.task_created) AS first_created,
-           max(t.task_created) AS last_created,
-           count(*) FILTER (WHERE r.resolved_at IS NOT NULL)::int AS n_resolved,
-           max(r.resolved_at) AS last_resolved,
-           count(*) FILTER (WHERE t.task_created <= $2)::int AS orig_n,
-           count(*) FILTER (WHERE t.task_created <= $2 AND r.resolved_at IS NULL)::int AS orig_unresolved,
-           -- blocked tasks (never ran, deadline-exceeded) don't set the finish (label 'ran', 2026-11-27)
-           max(r.resolved_at) FILTER (WHERE t.task_created <= $2
-                                        AND (r.run_id = 0 AND r.started_at IS NULL AND r.reason_resolved = 'deadline-exceeded' AND r.pending_at = r.resolved_at) IS NOT TRUE) AS orig_last_resolved
-    FROM queue_forecast_tasks t
-    LEFT JOIN LATERAL (
-      SELECT run_id, started_at, pending_at, resolved_at, reason_resolved FROM queue_forecast_task_runs r
-      WHERE r.task_id = t.task_id ORDER BY run_id DESC LIMIT 1
-    ) r ON true
-    WHERE t.task_group_id = $1`, [taskGroupId, tPred]);
+  const summary = await pool.query(GROUP_SUMMARY_SQL, [taskGroupId, tPred]);
   const sm = summary.rows[0];
   if (!sm.n_tasks && !est.rows.length) return null;
 
@@ -213,13 +241,14 @@ export async function getGroup(pool, taskGroupId) {
     eta: est.rows.length ? {
       note: SHADOW_NOTE,
       definition: 'Completion of the tasks that existed at predictionTime (the original graph), measured from t0 = earliest task_created. '
-        + 'Tasks that never ran and expired at their deadline (e.g. dependents of a failed task) do not count.',
+        + 'Blocked tasks (no run, and a dependency failed or was canceled) do not count: they will not run before their deadline.',
       t0: iso(est.rows[0].t0),
       predictionTime: iso(tPred),
       recommended: pickEstimator(est.rows.map(e => e.estimator)),
       originalGraph: {
         tasks: sm.orig_n,
         state: origDone ? 'done' : 'running',
+        blockedTasks: sm.orig_blocked ?? 0,
         actualFinish: origDone ? iso(sm.orig_last_resolved) : null,
       },
       estimates: est.rows.map(e => ({

@@ -147,7 +147,7 @@ test('handler: group -> eta, original-graph status, truncation', async () => {
       p50_s: 3600, p90_s: 7200, n_known: 50, repo_family: 'try', model_version: 'v1',
     }]],
     ['count(*)::int AS n_tasks', [{
-      n_tasks: 60, n_resolved: 60, orig_n: 50, orig_unresolved: 0,
+      n_tasks: 60, n_resolved: 57, orig_n: 50, orig_unresolved: 0, orig_blocked: 3,
       orig_last_resolved: '2026-11-20T11:30:00Z', first_created: '2026-11-20T10:00:00Z',
     }]],
     ['ORDER BY t.task_created', many],
@@ -160,6 +160,12 @@ test('handler: group -> eta, original-graph status, truncation', async () => {
   assert.strictEqual(b.eta.recommended, 'B1c*'); // B1c not live here -> next preference
   assert.strictEqual(b.eta.originalGraph.state, 'done');
   assert.strictEqual(b.eta.originalGraph.actualFinish, '2026-11-20T11:30:00.000Z');
+  // blocked tasks (no run, a dependency failed) don't hold the original graph open
+  assert.strictEqual(b.eta.originalGraph.blockedTasks, 3);
+  const sumQ = pool.calls.find(c => c.sql.includes('count(*)::int AS n_tasks'));
+  assert.match(sumQ.sql, /WITH RECURSIVE/);
+  assert.match(sumQ.sql, /resolved_at IS NULL AND NOT blocked/);
+  assert.match(sumQ.sql, /'\{completed,worker-shutdown,claim-expired,intermittent-task\}'::text\[\]/);
   assert.strictEqual(b.truncated, true);
   assert.strictEqual(b.tasks.length, GROUP_TASK_LIMIT);
   assert.strictEqual(b.tasks[0].latestRun, null);

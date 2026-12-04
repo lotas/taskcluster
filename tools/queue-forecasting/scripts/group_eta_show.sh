@@ -3,26 +3,44 @@
 #   scripts/group_eta_show.sh [hours=6] [family=try] [estimator=B1c]
 # finish_p50/p90 are wall-clock UTC estimates; actual is filled once every task
 # of the original graph has resolved (blank = still running).
-# Blocked tasks (never ran, deadline-exceeded) don't set actual (label 'ran'); before their
-# deadline they have no run yet, so such groups stay blank for up to ~24h.
+# Blocked tasks don't hold actual open: no run yet, requires all-completed, and a dependency whose
+# latest run ended with a final non-completed reason (or that is itself blocked); same rule as
+# src/api.js GROUP_SUMMARY_SQL (2026-12-04). Once expired (never ran, deadline-exceeded) they don't
+# set actual either (label 'ran').
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 hours="${1:-6}"; fam="${2:-try}"; est="${3:-B1c}"
 docker compose exec -T postgres psql -U postgres -d forecasting -X -q \
   -v hours="$hours" -v fam="$fam" -v est="$est" <<'SQL'
 \pset footer off
-WITH p AS (
+WITH RECURSIVE p AS (
   SELECT * FROM queue_forecast_group_predictions_shadow
   WHERE estimator = :'est' AND repo_family = :'fam'
     AND t_pred > now() - make_interval(hours => :hours)
-), lab AS (
-  SELECT p.task_group_id,
-         max(r.resolved_at) FILTER (WHERE (r.run_id = 0 AND r.started_at IS NULL AND r.reason_resolved = 'deadline-exceeded' AND r.pending_at = r.resolved_at) IS NOT TRUE) AS done_at,
-         bool_or(r.task_id IS NULL OR r.resolved_at IS NULL) AS running
+), kt AS (
+  SELECT p.task_group_id, t.task_id, t.requires, t.dependencies,
+         r.run_id, r.started_at, r.pending_at, r.resolved_at, r.reason_resolved
   FROM p
   JOIN queue_forecast_tasks t ON t.task_group_id = p.task_group_id
    AND t.task_created >= p.t0 AND t.task_created <= p.t_pred
-  LEFT JOIN queue_forecast_task_runs r ON r.task_id = t.task_id
+  LEFT JOIN LATERAL (
+    SELECT run_id, started_at, pending_at, resolved_at, reason_resolved FROM queue_forecast_task_runs r
+    WHERE r.task_id = t.task_id ORDER BY run_id DESC LIMIT 1
+  ) r ON true
+), edges AS (
+  SELECT kt.task_id, d.dep FROM kt CROSS JOIN LATERAL unnest(kt.dependencies) AS d(dep)
+  WHERE kt.run_id IS NULL AND kt.requires = 'all-completed'
+), bad AS (
+  SELECT task_id FROM kt
+  WHERE resolved_at IS NOT NULL
+    AND reason_resolved <> ALL ('{completed,worker-shutdown,claim-expired,intermittent-task}'::text[])
+  UNION
+  SELECT e.task_id FROM edges e JOIN bad b ON b.task_id = e.dep
+), lab AS (
+  SELECT kt.task_group_id,
+         max(kt.resolved_at) FILTER (WHERE (kt.run_id = 0 AND kt.started_at IS NULL AND kt.reason_resolved = 'deadline-exceeded' AND kt.pending_at = kt.resolved_at) IS NOT TRUE) AS done_at,
+         bool_or(kt.resolved_at IS NULL AND NOT (kt.run_id IS NULL AND b.task_id IS NOT NULL)) AS running
+  FROM kt LEFT JOIN bad b USING (task_id)
   GROUP BY 1
 )
 SELECT p.task_group_id, p.n_known AS tasks,
