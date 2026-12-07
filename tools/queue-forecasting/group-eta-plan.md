@@ -273,6 +273,12 @@ first B2q shadow read (~12-08), so that read has no break in the middle.
   API CTE), `b2_frames` drops blocked tasks, the fit passes `blocked_aware=True`, and the live day cache is
   re-extracted (force) so the cal days carry `blocked_from`. Groups with only blocked tasks left then get no
   B2 rows (27/209 try+other groups at +120m on a 12-03 sample).
+- Offline eval 12-04 (test 11-24..11-30, label ran, try; `~/qf-group-eta/g4c-{off,on}/`): B2* off -> on
+  at +15/30/60/120: w2x 0.593/0.521/0.468/0.416 -> 0.594/0.525/0.476/0.421, cov90 0.896/0.898/0.902/0.892 ->
+  0.897/0.898/0.901/0.894, pin90 27.4/38.0/47.8/63.6 -> 27.4/37.9/47.7/63.0. Small because only 117/8,764
+  try rows change (1.3%). On those rows raw B2 MAE 150/136/198/232 -> 88/31/79/125 min. Offline scores
+  only groups whose `ran` end is after tau, so it misses the main live gain: no rows for groups that are
+  done apart from their blocked tasks. Worth switching; it costs nothing on the rest.
 
 ## Status and next steps (handoff 2026-11-20)
 
