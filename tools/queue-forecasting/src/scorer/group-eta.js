@@ -37,6 +37,27 @@ export const ESTIMATOR_PREFERENCE = ['B1c', 'B1c*', 'B0'];
 export const INFLIGHT_MARKER = '+';
 export const isStaticEstimator = name => !name.includes(INFLIGHT_MARKER);
 
+/**
+ * Default in-flight estimator (base name, without '+<c>m') once one is shown (todo item 5,
+ * gated on a remaining-time bar). B2q* since 2026-12-09: live paired read 12-02..12-08
+ * (same group + checkpoint), try +15/30/60/120: MAE 97/130/175/221 vs B2* 122/172/244/331 min,
+ * w2x 0.61/0.58/0.59/0.53 vs 0.54/0.47/0.38/0.17, cov90 0.83/0.80/0.77/0.74 vs 0.80/0.75/0.66/0.56;
+ * >= B2* in every family. B2* stays as the fallback and shadow comparison.
+ */
+export const INFLIGHT_PREFERENCE = ['B2q*', 'B2*'];
+
+/**
+ * Preferred in-flight estimator among `names` for checkpoint `cMin` (minutes): the full
+ * name ('B2q*+30m'), else null. Static names are ignored.
+ */
+export function pickInflightEstimator(names, cMin) {
+  for (const base of INFLIGHT_PREFERENCE) {
+    const full = `${base}${INFLIGHT_MARKER}${cMin}m`;
+    if (names.includes(full)) return full;
+  }
+  return null;
+}
+
 /** First preferred estimator present in `names`, else the first name, else null. */
 export function pickEstimator(names) {
   for (const e of ESTIMATOR_PREFERENCE) if (names.includes(e)) return e;

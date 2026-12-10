@@ -14,6 +14,10 @@
            (group_eta_queueaware.py, mode b1): running/pending tasks use their served
            run/wait prediction from queue_forecast_run_predictions.
 
+Blocked-aware since 2026-12-09 (G4 c, model["blocked_aware"]): tasks blocked at tau (a
+dependency failed, group_eta_baselines.blocked_from) don't count as running for B2* or
+B2q*, in fit and predict. A model pickled without the flag predicts as before.
+
 B2* rows keep the static t_pred (it defines the original graph = the label); the
 checkpoint is tau = t_pred + c from the estimator name. They are computed AT tau
 (task resolution state reconstructed from resolved_at), so a late cron run gives
@@ -43,6 +47,8 @@ from scripts import group_eta_inflight as inflight
 from scripts import group_eta_queueaware as qa
 
 MAX_DECISION_HOURS = 6
+# G4 (c), 2026-12-09: blocked tasks are not running for B2*/B2q* (fit and predict).
+BLOCKED_AWARE = True
 DEFAULT_DATA_DIR = Path(os.environ.get("QF_GROUP_ETA_DIR", "data/group_eta"))
 
 # Groups whose decision task resolved in the window. The decision task is the
@@ -101,6 +107,9 @@ VALUES (to_timestamp(%s), to_timestamp(%s), %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT DO NOTHING
 """
 
+B2_TASKS_COLS = ["task_group_id", "repo_family", "normalized_name", "created", "n_runs", "n_unresolved",
+                 "last_resolved", "task_id", "requires", "dependencies", "first_pending", "last_reason"]
+
 B2_PREFIX = "B2*+"
 B2Q_PREFIX = "B2q*+"
 
@@ -124,22 +133,38 @@ WHERE s.t_pred + make_interval(mins => c.c_min) >  now() - make_interval(mins =>
 
 # Original-graph tasks of the due groups with their resolution state. Final state per
 # task, like the offline extract: a task counts as resolved at tau iff it has runs, none
-# unresolved, and the last resolution is <= tau.
+# unresolved, and the last resolution is <= tau. task_id .. last_reason feed
+# group_eta_baselines.blocked_from (same columns as its EXTRACT_SQL).
 B2_TASKS_SQL = """
 SELECT t.task_group_id, coalesce(t.repo_family, 'unknown') AS repo_family,
        coalesce(t.normalized_name, '?') AS normalized_name,
        extract(epoch FROM t.task_created)::float8 AS created,
-       r.n_runs, r.n_unresolved, r.last_resolved
+       r.n_runs, r.n_unresolved, r.last_resolved,
+       t.task_id, t.requires, t.dependencies, r.first_pending, r.last_reason
 FROM queue_forecast_tasks t
 LEFT JOIN LATERAL (
   SELECT count(*)::int AS n_runs,
          count(*) FILTER (WHERE resolved_at IS NULL)::int AS n_unresolved,
-         extract(epoch FROM max(resolved_at))::float8 AS last_resolved
+         extract(epoch FROM max(resolved_at))::float8 AS last_resolved,
+         extract(epoch FROM min(pending_at))::float8 AS first_pending,
+         (array_agg(reason_resolved ORDER BY run_id DESC))[1] AS last_reason
   FROM queue_forecast_task_runs r WHERE r.task_id = t.task_id
 ) r ON true
 WHERE t.task_group_id = ANY(%(gids)s)
   AND t.task_created >= to_timestamp(%(lo)s) AND t.task_created <= to_timestamp(%(hi)s)
 """
+
+
+def _days_missing(cache: Path, start: dt.date, end: dt.date, col: str) -> list[dt.date]:
+    """Days in [start, end] whose cache file exists but has no column `col`."""
+    import pyarrow.parquet as pq
+
+    out = []
+    for d in g._days(start, end):
+        f = cache / f"{d.isoformat()}.parquet"
+        if f.exists() and col not in pq.read_schema(f).names:
+            out.append(d)
+    return out
 
 
 def _today() -> dt.date:
@@ -155,6 +180,9 @@ def fit(data_dir: Path, excluded: set[dt.date]) -> None:
     yday = today - dt.timedelta(days=1)
     g.extract(data_dir, start, yday - dt.timedelta(days=1), force=False)
     g.extract(data_dir, yday, yday, force=True)
+    # Blocked-aware B2 needs blocked_from (cache files before 2026-12-04 lack it): re-extract those.
+    for d in _days_missing(data_dir / "tasks", start, yday, "blocked_from"):
+        g.extract(data_dir, d, d, force=True)
 
     tasks = g.load_tasks(data_dir)
     tasks = tasks[tasks["created"] >= g._ts(start)]
@@ -170,7 +198,9 @@ def fit(data_dir: Path, excluded: set[dt.date]) -> None:
     # (exactly the offline eval in group_eta_inflight.evaluate).
     cal_days = sorted(tr["day"].unique())[-g.CAL_DAYS:]
     cal = tr[tr["day"].isin(cal_days)]
-    model["b2_factors"] = inflight.fit_b2_factors(model["b1_full"], cal, known[known["gid"].isin(cal.index)])
+    model["blocked_aware"] = BLOCKED_AWARE
+    model["b2_factors"] = inflight.fit_b2_factors(model["b1_full"], cal, known[known["gid"].isin(cal.index)],
+                                                  BLOCKED_AWARE)
     # B2q*: same calibration groups, from the per-run cache. A failure here must not
     # cost the static/B2* fit, so predict just skips B2q* (no b2q_factors).
     try:
@@ -193,6 +223,8 @@ def fit_b2q(data_dir: Path, b1, cal: pd.DataFrame, gid_codes: dict, cal_days, yd
     first = dt.date.fromisoformat(str(min(cal_days))[:10])
     qa.extract(data_dir, first, yday - dt.timedelta(days=1), force=False)
     qa.extract(data_dir, yday, yday, force=True)
+    for d in _days_missing(data_dir / "runs", first, yday, "blocked_from"):
+        qa.extract(data_dir, d, d, force=True)
     for f in (data_dir / "runs").glob("*.parquet"):
         if f.stem < first.isoformat():
             f.unlink()
@@ -201,7 +233,7 @@ def fit_b2q(data_dir: Path, b1, cal: pd.DataFrame, gid_codes: dict, cal_days, yd
     runs = runs[runs["gid"].isin(cal.index)]
     runs = runs[runs["created"].to_numpy() <= runs["gid"].map(cal["t_pred"]).to_numpy()]  # original graph
     runs["gid"] = runs["gid"].astype(int)
-    return qa.fit_b2q_factors(b1, cal, runs)
+    return qa.fit_b2q_factors(b1, cal, runs, BLOCKED_AWARE)
 
 
 def predict(data_dir: Path, lookback_min: int, estimators: list[str], b2: bool = False) -> None:
@@ -266,8 +298,10 @@ def predict_inflight(conn, model: dict, lookback_min: int) -> None:
     hdr = due.drop_duplicates("task_group_id").set_index("task_group_id")
     tasks = pd.DataFrame(conn.execute(B2_TASKS_SQL, {"gids": hdr.index.tolist(), "lo": float(hdr["t0"].min()),
                                                      "hi": float(hdr["t_pred"].max())}).fetchall(),
-                         columns=["task_group_id", "repo_family", "normalized_name", "created",
-                                  "n_runs", "n_unresolved", "last_resolved"])
+                         columns=B2_TASKS_COLS)
+    ba = bool(model.get("blocked_aware", False))
+    if ba:
+        tasks["blocked_from"] = g.blocked_from(tasks).to_numpy()
     rows = b2_rows(model, due, tasks)
     with conn.cursor() as cur:
         cur.executemany(INSERT_SQL, rows)
@@ -280,11 +314,15 @@ def predict_inflight(conn, model: dict, lookback_min: int) -> None:
     runs = pd.DataFrame(conn.execute(B2Q_RUNS_SQL, {"gids": hdr.index.tolist(), "lo": float(hdr["t0"].min()),
                                                     "hi": float(hdr["t_pred"].max())}).fetchall(),
                         columns=B2Q_RUNS_COLS)
+    if ba:
+        runs["blocked_from"] = runs["task_id"].map(tasks.set_index("task_id")["blocked_from"]).to_numpy(dtype=float)
     qrows = b2q_rows(model, due, runs)
+    nb = int((tasks["blocked_from"].notna()).sum()) if ba else 0
     with conn.cursor() as cur:
         cur.executemany(INSERT_SQL, qrows)
     conn.commit()
-    print(f"[group-eta predict] B2q*: {len(qrows)} rows", flush=True)
+    print(f"[group-eta predict] B2q*: {len(qrows)} rows" + (f" (blocked-aware, {nb} blocked tasks)" if ba else ""),
+          flush=True)
 
 
 def b2q_rows(model: dict, due: pd.DataFrame, runs: pd.DataFrame) -> list[tuple]:
@@ -301,7 +339,8 @@ def b2q_rows(model: dict, due: pd.DataFrame, runs: pd.DataFrame) -> list[tuple]:
             continue
         gids = d["task_group_id"].unique()
         gg = groups.loc[gids]
-        p = qa.predict_b2q_star(model["b1_full"], fac, gg, r[r["gid"].isin(gids)], c * 60.0)
+        p = qa.predict_b2q_star(model["b1_full"], fac, gg, r[r["gid"].isin(gids)], c * 60.0,
+                                bool(model.get("blocked_aware", False)))
         for gid, pr in p.iterrows():
             h = gg.loc[gid]
             rows.append((float(h["t0"]), float(h["t_pred"]), float(pr["p50"]), float(pr["p90"]), int(h["n_known"]),
@@ -313,13 +352,17 @@ def b2_frames(due: pd.DataFrame, tasks: pd.DataFrame) -> tuple[pd.DataFrame, pd.
     """(groups, known) for inflight.predict_b2_star from B2_DUE_SQL / B2_TASKS_SQL rows.
 
     known = original-graph tasks (created in [t0, t_pred]); last_resolved = inf while
-    the task has no runs or an unresolved run."""
+    the task has no runs or an unresolved run. blocked_from / first_pending are carried
+    when tasks has blocked_from (blocked-aware model)."""
     groups = due.drop_duplicates("task_group_id").set_index("task_group_id")[["t0", "t_pred", "repo_family", "n_known"]]
     k = tasks.merge(groups[["t0", "t_pred"]], left_on="task_group_id", right_index=True)
     k = k[(k["created"] >= k["t0"]) & (k["created"] <= k["t_pred"])]
     pending = (k["n_runs"].fillna(0) == 0) | (k["n_unresolved"].fillna(0) > 0) | k["last_resolved"].isna()
     k = k.assign(last_resolved=k["last_resolved"].where(~pending, np.inf))
-    known = k.rename(columns={"task_group_id": "gid"})[["gid", "repo_family", "normalized_name", "t0", "last_resolved"]]
+    cols = ["gid", "repo_family", "normalized_name", "t0", "last_resolved"]
+    if "blocked_from" in k:
+        cols += ["blocked_from", "first_pending"]
+    known = k.rename(columns={"task_group_id": "gid"})[cols]
     return groups, known.reset_index(drop=True)
 
 
@@ -331,7 +374,8 @@ def b2_rows(model: dict, due: pd.DataFrame, tasks: pd.DataFrame) -> list[tuple]:
         gids = d["task_group_id"].unique()
         gg = groups.loc[gids]
         p = inflight.predict_b2_star(model["b1_full"], model["b2_factors"][c], gg,
-                                     known[known["gid"].isin(gids)], c * 60.0)
+                                     known[known["gid"].isin(gids)], c * 60.0,
+                                     bool(model.get("blocked_aware", False)))
         for gid, r in p.iterrows():
             h = gg.loc[gid]
             rows.append((float(h["t0"]), float(h["t_pred"]), float(r["p50"]), float(r["p90"]), int(h["n_known"]),

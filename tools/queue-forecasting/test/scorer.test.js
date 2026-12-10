@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { predictGroup, sizeBucket, mode, validateModel, pickEstimator, isStaticEstimator } from '../src/scorer/group-eta.js';
+import { predictGroup, sizeBucket, mode, validateModel, pickEstimator, isStaticEstimator,
+  pickInflightEstimator } from '../src/scorer/group-eta.js';
 import { validateRow, validateExclude, validateGroupBody, createGate, BadRequest } from '../src/playground-scorer.js';
 
 const MODEL = validateModel({
@@ -140,4 +141,11 @@ test('pickEstimator: B1c is the default, then B1c*, then B0, then whatever is li
 test('isStaticEstimator: B2* in-flight re-estimates are not static', () => {
   for (const e of ['B0', 'B1c', 'B1c*', 'B1c**']) assert.ok(isStaticEstimator(e), e);
   for (const e of ['B2*+15m', 'B2*+120m', 'B2q*+15m', 'B2q*+120m']) assert.ok(!isStaticEstimator(e), e);
+});
+
+test('pickInflightEstimator: B2q* first, then B2*, per checkpoint; static names ignored', () => {
+  assert.strictEqual(pickInflightEstimator(['B1c', 'B2*+30m', 'B2q*+30m'], 30), 'B2q*+30m');
+  assert.strictEqual(pickInflightEstimator(['B1c', 'B2*+30m', 'B2q*+15m'], 30), 'B2*+30m');
+  assert.strictEqual(pickInflightEstimator(['B1c', 'B2q*+15m'], 60), null);
+  assert.strictEqual(pickInflightEstimator([], 15), null);
 });

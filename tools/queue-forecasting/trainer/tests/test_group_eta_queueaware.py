@@ -117,3 +117,40 @@ def test_fit_b2q_factors_and_predict_star_b1_mode():
     out = q.predict_b2q_star(_b1(), f[15], groups, runs, 900.0)
     assert out.loc[1, "p50"] == pytest.approx(raw.loc[1, "p50"])
     assert out.loc[1, "p90"] >= out.loc[1, "p50"] >= 1000.0
+
+
+def test_runs_blocked_from_failed_dependency_and_chain():
+    """A failed at 500; B (all-completed, needs A) never ran -> blocked from 500; C needs B -> 500
+    (chain); D needs A but requires all-resolved -> not blocked; E needs a completed task."""
+    nan = np.nan
+    rows = [
+        # task, requires, deps, run, pending, resolved, reason
+        ("A", "all-completed", [], 0, 10, 500, "failed"),
+        ("B", "all-completed", ["A"], None, nan, nan, None),
+        ("C", "all-completed", ["B"], None, nan, nan, None),
+        ("D", "all-resolved", ["A"], None, nan, nan, None),
+        ("F", "all-completed", [], 0, 10, 300, "worker-shutdown"),  # retried: not final
+        ("F", "all-completed", [], 1, 300, 400, "completed"),
+        ("E", "all-completed", ["F"], None, nan, nan, None),
+    ]
+    df = pd.DataFrame(rows, columns=["task_id", "requires", "dependencies", "run_id", "pending", "resolved",
+                                     "reason_resolved"])
+    bf = q.runs_blocked_from(df)
+    assert list(bf.index) == list(df.index)
+    got = dict(zip(df["task_id"], bf))
+    assert got["B"] == 500.0 and got["C"] == 500.0
+    assert all(np.isnan(got[t]) for t in ("A", "D", "E", "F"))
+
+
+def test_task_states_blocked_aware_drops_only_unscheduled_blocked_tasks():
+    runs = _runs()
+    # d (no run) blocked since 900 <= tau 1000 -> dropped; c is pending (has a run) -> kept
+    runs["blocked_from"] = runs["task_id"].map({"c": 500.0, "d": 900.0}).astype(float)
+    st = q.task_states(runs, pd.Series({1: 1000.0}), blocked_aware=True)
+    assert set(st["task_id"]) == {"b", "c", "e"}
+    # blocked only after tau: still counted
+    runs["blocked_from"] = runs["task_id"].map({"d": 1500.0}).astype(float)
+    st = q.task_states(runs, pd.Series({1: 1000.0}), blocked_aware=True)
+    assert set(st["task_id"]) == {"b", "c", "d", "e"}
+    # flag off ignores the column
+    assert len(q.task_states(runs, pd.Series({1: 1000.0}))) == 4

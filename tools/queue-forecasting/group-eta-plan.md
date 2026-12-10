@@ -280,6 +280,44 @@ first B2q shadow read (~12-08), so that read has no break in the middle.
   only groups whose `ran` end is after tau, so it misses the main live gain: no rows for groups that are
   done apart from their blocked tasks. Worth switching; it costs nothing on the rest.
 
+### B2q\* live read and promotion; blocked-aware B2 live — 2026-12-09
+
+**Paired live read** (user decision 12-09: promote B2q\*, then switch both in-flight estimators to blocked-aware).
+The weekly 12-08 §6b put B2\* since 11-26 next to B2q\* since 12-02, so the rows covered different groups (try
++120m median remaining 146 vs 505 min). Re-scored on (group, checkpoint) pairs that have both estimators,
+t_pred >= 12-02 16:17, groups at least 1 day old; §6b is paired from now on.
+
+| try, +15/30/60/120 m | n | MAE min | w2x | cov90 | pin90 min |
+|---|---|---|---|---|---|
+| B2q\* | 3226/2147/1418/938 | 97/130/175/221 | 0.61/0.58/0.59/0.53 | 0.83/0.80/0.77/0.74 | 43/55/74/90 |
+| B2\*  | same | 122/172/244/331 | 0.54/0.47/0.38/0.17 | 0.80/0.75/0.66/0.56 | 55/78/114/135 |
+| B1c-static | same | 123/178/258/356 | 0.38/0.39/0.25/0.24 | 0.76/0.64/0.61/0.52 | 53/77/113/160 |
+
+B2q\* is at least as good as B2\* in every family. The offline concern about other/unknown did not show up live:
+unknown +30 w2x 0.91 vs 0.79 and pin90 33 vs 83; other pin90 is 18-36% lower at every checkpoint. The only
+regressions are coverage on autoland +60 (0.88 vs 0.93) and central +30 (0.80 vs 0.86); pinball on autoland and
+central is within about 1-4 min. Still open: try under-covers (0.74-0.83), w2x is below the 0.70 span bar, and there
+is no agreed remaining-time bar. Promotion therefore only sets the default for when in-flight estimates get shown:
+`src/scorer/group-eta.js` `INFLIGHT_PREFERENCE = ['B2q*', 'B2*']` / `pickInflightEstimator`. Nothing user-facing
+reads it yet (item 5 is gated). B2\* keeps running as the shadow comparison.
+
+**Blocked-aware live (G4 c switch).** `group_eta_live.BLOCKED_AWARE = True` is stored in the pickle as
+`model["blocked_aware"]`. Predict follows the pickle, so a model fitted before the switch predicts as before and
+fit and predict never disagree.
+- Predict: `B2_TASKS_SQL` adds `task_id, requires, dependencies, first_pending, last_reason`; the result goes through
+  `group_eta_baselines.blocked_from` (the same rule as the offline extract, in-memory over the due groups' original
+  graph). For B2q\* it is mapped onto the runs by task_id, so `B2Q_RUNS_SQL` is unchanged. Measured on 148 due
+  groups (21.9k tasks): 0.4 s, the same as the old query; blocked_from 0.04 s.
+- B2\*: `predict_b2(..., blocked_aware)` as offline. B2q\*: `task_states(..., blocked_aware)` drops tasks with no
+  run pending by tau and `blocked_from <= tau`. Groups waiting only on blocked tasks get no row.
+- Fit: B2\* factors and B2q\* factors are both fitted blocked-aware. The run cache now stores `blocked_from`
+  (`group_eta_queueaware.runs_blocked_from`; RUNS_SQL adds requires/dependencies/reason_resolved, which are
+  dropped after use). The fit re-extracts any cached day in its window that lacks `blocked_from`
+  (`_days_missing`); task cache 11-23..12-03 and run cache 12-05..12-08 were re-extracted on the 12-09 manual
+  fit.
+- Offline B2q eval (`group_eta_queueaware.evaluate`) is still not blocked-aware: the offline run cache has no
+  `blocked_from`.
+
 ## Status and next steps (handoff 2026-11-20)
 
 Nothing long-running is in flight; everything is committed (HEAD 97a694eb7f).

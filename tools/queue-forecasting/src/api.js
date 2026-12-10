@@ -193,7 +193,8 @@ export async function getTask(pool, taskId) {
 export async function getGroup(pool, taskGroupId) {
   // Only estimators still produced by the pipeline (predicted within 1h of the
   // newest prediction); retired ones (B1i, B1i*) keep old rows until retention.
-  // In-flight rows (B2*+<c>m, B2q*+<c>m) are internal shadow only (not exposed yet).
+  // In-flight rows (B2*+<c>m, B2q*+<c>m) are internal shadow only (not exposed yet; when they are,
+  // pick with pickInflightEstimator: B2q* default since 2026-12-09).
   const est = await pool.query(`
     WITH live AS (
       SELECT estimator FROM queue_forecast_group_predictions_shadow

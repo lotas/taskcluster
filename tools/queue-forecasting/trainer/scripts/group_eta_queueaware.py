@@ -20,7 +20,9 @@ for each task's state at tau = t_pred + c:
 
 Group quantile = max over tasks (comonotone, like B2). B2q* = B2q with the B2*
 remaining-time factors (per checkpoint x family, fitted on the last CAL_DAYS of
-training); B2q+ = raw p50, calibrated p90 only. Dependencies are not used yet (full coverage only from 2026-11-17).
+training); B2q+ = raw p50, calibrated p90 only. Dependencies are used only for blocked tasks
+(blocked_aware, G4 c: a task whose dependency failed won't run; live since 2026-12-09; the
+offline eval below is not blocked-aware, older run caches have no blocked_from).
 
 Cache: <data-dir>/runs/<day>.parquet, one row per run (or per task without runs)
 of grouped tasks created that day, with the run's served prediction.
@@ -58,10 +60,12 @@ RUNS_SQL = """
 SELECT t.task_group_id, t.task_id, coalesce(t.repo_family, 'unknown') AS repo_family,
        coalesce(t.normalized_name, '?') AS normalized_name, t.task_queue_id,
        extract(epoch FROM t.task_created)::float8 AS created,
+       t.requires, t.dependencies,
        r.run_id,
        extract(epoch FROM r.pending_at)::float8 AS pending,
        extract(epoch FROM r.started_at)::float8 AS started,
        extract(epoch FROM r.resolved_at)::float8 AS resolved,
+       r.reason_resolved,
        extract(epoch FROM p.predicted_at)::float8 AS predicted_at,
        p.wait_p50_s, p.wait_p90_s, p.run_p50_s, p.run_p90_s
 FROM queue_forecast_tasks t
@@ -90,6 +94,8 @@ def extract(data_dir: Path, start: dt.date, end: dt.date, force: bool) -> None:
             with conn.cursor() as cur:
                 cur.execute(RUNS_SQL, (d, d + dt.timedelta(days=1)))
                 df = pd.DataFrame(cur.fetchall(), columns=[c.name for c in cur.description])
+            df["blocked_from"] = runs_blocked_from(df)
+            df = df.drop(columns=["requires", "dependencies", "reason_resolved"])
             for c in CAT_COLS:
                 df[c] = df[c].astype("category")
             df["run_id"] = df["run_id"].astype("Int16")
@@ -97,6 +103,24 @@ def extract(data_dir: Path, start: dt.date, end: dt.date, force: bool) -> None:
             df.to_parquet(tmp, index=False)
             tmp.rename(path)
             print(f"[extract-runs] {d}: {len(df):,} rows in {time.time() - t:.0f}s", flush=True)
+
+
+def runs_blocked_from(runs: pd.DataFrame) -> pd.Series:
+    """Per run row: its task's blocked_from (group_eta_baselines.blocked_from, G4 c), else NaN.
+
+    runs: one row per run (or per task without runs) with task_id (str), requires,
+    dependencies, run_id, pending, resolved, reason_resolved. Dependencies outside the
+    frame are unknown (no propagation), as in the per-day task extract."""
+    r = runs.assign(unres=(runs["run_id"].notna() & runs["resolved"].isna()).to_numpy())
+    last = r[r["run_id"].notna()].sort_values("run_id").drop_duplicates("task_id", keep="last")
+    per = r.groupby("task_id", sort=False).agg(
+        requires=("requires", "first"), dependencies=("dependencies", "first"),
+        n_runs=("run_id", "count"), n_unresolved=("unres", "sum"),
+        first_pending=("pending", "min"), last_resolved=("resolved", "max"))
+    per["last_reason"] = last.set_index("task_id")["reason_resolved"].reindex(per.index)
+    per = per.reset_index()
+    bf = pd.Series(g.blocked_from(per).to_numpy(), index=per["task_id"].to_numpy())
+    return pd.Series(runs["task_id"].map(bf).to_numpy(dtype=float), index=runs.index)
 
 
 def cap_waits(runs: pd.DataFrame) -> pd.DataFrame:
@@ -153,12 +177,16 @@ def _valid(p50, p90) -> np.ndarray:
 
 # ---------------------------------------------------------------- predict ---
 
-def task_states(runs_k: pd.DataFrame, tau_by_gid: pd.Series) -> pd.DataFrame:
+def task_states(runs_k: pd.DataFrame, tau_by_gid: pd.Series, blocked_aware: bool = False) -> pd.DataFrame:
     """One row per known task still unresolved at its group's tau, with state and
     the current run's fields. runs_k: run-cache rows of known tasks, with 'gid'.
 
     Like B2, a task counts as resolved at tau iff it has runs, all resolved, and
-    the last resolution is <= tau (final state)."""
+    the last resolution is <= tau (final state).
+
+    blocked_aware (G4 c, live since 2026-12-09): tasks blocked at tau (blocked_from <= tau
+    and no run pending by tau, as inflight.blocked_at) are dropped: they won't run before
+    their deadline. Needs a blocked_from column (runs_blocked_from)."""
     r = runs_k.assign(tau=runs_k["gid"].map(tau_by_gid).to_numpy(),
                       unres=(runs_k["run_id"].notna() & runs_k["resolved"].isna()).to_numpy())
     per = r.groupby("task_id", observed=True).agg(
@@ -174,6 +202,10 @@ def task_states(runs_k: pd.DataFrame, tau_by_gid: pd.Series) -> pd.DataFrame:
     started = s["started"].notna() & (s["started"] <= s["tau"])
     ended = s["resolved"].notna() & (s["resolved"] <= s["tau"])  # current run over, retry not pending yet
     s["state"] = np.select([s["run_id"].isna() | ended, started], ["unscheduled", "running"], "pending")
+    if blocked_aware:
+        bf = s["task_id"].map(r.drop_duplicates("task_id").set_index("task_id")["blocked_from"])
+        with np.errstate(invalid="ignore"):
+            s = s[~(s["run_id"].isna() & (bf.to_numpy(dtype=float) <= s["tau"].to_numpy()))]
     return s.reset_index(drop=True)
 
 
@@ -244,11 +276,11 @@ def task_quantiles(states: pd.DataFrame, b1, stream: pd.DataFrame, unsched: str)
 
 
 def predict_b2q(b1, runs_k: pd.DataFrame, groups: pd.DataFrame, stream: pd.DataFrame,
-                c_s: float, unsched: str = "queue") -> pd.DataFrame:
+                c_s: float, unsched: str = "queue", blocked_aware: bool = False) -> pd.DataFrame:
     """Raw B2q spans from t0 (p50/p90) by gid, for groups with >= 1 task unresolved
-    at tau = t_pred + c_s. runs_k needs gid (index of groups)."""
+    (and, if blocked_aware, not blocked) at tau = t_pred + c_s. runs_k needs gid (index of groups)."""
     tau = groups["t_pred"] + c_s
-    st = task_states(runs_k, tau)
+    st = task_states(runs_k, tau, blocked_aware)
     if st.empty:
         return pd.DataFrame(columns=["p50", "p90"], dtype=float)
     st["t0"] = st["gid"].map(groups["t0"]).to_numpy()
@@ -258,11 +290,11 @@ def predict_b2q(b1, runs_k: pd.DataFrame, groups: pd.DataFrame, stream: pd.DataF
     return pd.DataFrame({"p50": agg["p50"] - t0, "p90": agg["p90"] - t0}, index=agg.index)
 
 
-def b2q_live(b1, runs_k, groups, stream, c_s, unsched):
+def b2q_live(b1, runs_k, groups, stream, c_s, unsched, blocked_aware: bool = False):
     tau = groups["t_pred"] + c_s
     e = tau - groups["t0"]
     live = groups.index[(groups["end"] > tau).to_numpy()]
-    pred = predict_b2q(b1, runs_k[runs_k["gid"].isin(live)], groups.loc[live], stream, c_s, unsched)
+    pred = predict_b2q(b1, runs_k[runs_k["gid"].isin(live)], groups.loc[live], stream, c_s, unsched, blocked_aware)
     return pred.reindex(live).dropna(), e
 
 
@@ -278,21 +310,22 @@ def calibrated(raw: pd.DataFrame, groups, e, factors) -> pd.DataFrame:
 LIVE_MODE = "b1"
 
 
-def fit_b2q_factors(b1, cal_groups: pd.DataFrame, cal_runs: pd.DataFrame) -> dict[int, pd.DataFrame]:
+def fit_b2q_factors(b1, cal_groups: pd.DataFrame, cal_runs: pd.DataFrame,
+                    blocked_aware: bool = False) -> dict[int, pd.DataFrame]:
     """B2q* remaining-time factors per checkpoint, like inflight.fit_b2_factors.
     cal_runs: run-cache rows of the calibration groups' known tasks, with int 'gid'."""
     out = {}
     for c in inf.CHECKPOINTS_MIN:
-        cp, ce = b2q_live(b1, cal_runs, cal_groups, None, c * 60.0, LIVE_MODE)
+        cp, ce = b2q_live(b1, cal_runs, cal_groups, None, c * 60.0, LIVE_MODE, blocked_aware)
         out[c] = inf.remaining_factors(cp, cal_groups, ce)
     return out
 
 
 def predict_b2q_star(b1, factors_c: pd.DataFrame, groups: pd.DataFrame, runs_k: pd.DataFrame,
-                     c_s: float) -> pd.DataFrame:
+                     c_s: float, blocked_aware: bool = False) -> pd.DataFrame:
     """Calibrated B2q* spans from t0 (p50/p90, floored at the elapsed time) for the
     groups with a task unresolved at tau = t_pred + c_s. groups: t0, t_pred, repo_family."""
-    raw = predict_b2q(b1, runs_k, groups, None, c_s, LIVE_MODE)
+    raw = predict_b2q(b1, runs_k, groups, None, c_s, LIVE_MODE, blocked_aware)
     if raw.empty:
         return raw
     e = groups["t_pred"] + c_s - groups["t0"]

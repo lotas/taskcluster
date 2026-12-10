@@ -156,3 +156,74 @@ def test_b2q_rows_skipped_checkpoint_without_factors():
     due = pd.DataFrame({"task_group_id": ["R"], "t0": 0.0, "t_pred": 220.0, "repo_family": "try",
                         "n_known": 6, "c_min": [60]})
     assert live.b2q_rows(model, due, _b2q_runs()) == []
+
+
+class _FakeConn:
+    """psycopg stand-in: execute(sql) answers from a {sql: rows} map; inserts are recorded."""
+
+    def __init__(self, answers):
+        self.answers, self.inserted = answers, []
+
+    def execute(self, sql, params=None):
+        rows = self.answers[sql]
+        return type("R", (), {"fetchall": lambda _self: rows})()
+
+    def cursor(self):
+        conn = self
+
+        class C:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def executemany(self, sql, rows):
+                conn.inserted += list(rows)
+        return C()
+
+    def commit(self):
+        pass
+
+
+def _blocked_answers():
+    """Group R at tau = 220 + 900: task0 failed at 300, task1 (needs task0) never ran -> blocked
+    since 300; everything else resolved by 700. Only task1 is 'unresolved' at tau."""
+    nan = np.nan
+    due = [("R", 0.0, 220.0, "try", 6, 15)]
+    tasks = [("R", "try", "decision", 0.0, 1, 0, 100.0, "R", "all-completed", [], 0.0, "completed"),
+             ("R", "try", "task0", 60.0, 1, 0, 300.0, "R-t0", "all-completed", ["R"], 100.0, "failed"),
+             ("R", "try", "task1", 60.0, 0, 0, None, "R-t1", "all-completed", ["R-t0"], None, None)]
+    tasks += [("R", "try", f"task{i}", 60.0, 1, 0, 700.0, f"R-t{i}", "all-completed", ["R"], 100.0, "completed")
+              for i in (2, 3, 4)]
+    runs = [("R", "R", "try", "decision", "Q", 0.0, 0.0, 0.0, 10.0, 100.0, 5, 10, 90, 100),
+            ("R", "R-t0", "try", "task0", "Q", 60.0, 0.0, 100.0, 200.0, 300.0, 50, 100, 500, 900),
+            ("R", "R-t1", "try", "task1", "Q", 60.0, nan, nan, nan, nan, nan, nan, nan, nan)]
+    runs += [("R", f"R-t{i}", "try", f"task{i}", "Q", 60.0, 0.0, 100.0, 200.0, 700.0, 50, 100, 500, 900)
+             for i in (2, 3, 4)]
+    return {live.B2_DUE_SQL: due, live.B2_TASKS_SQL: tasks, live.B2Q_RUNS_SQL: runs}
+
+
+@pytest.mark.parametrize("blocked_aware, want", [(False, {"B2*+15m", "B2q*+15m"}), (True, set())])
+def test_predict_inflight_blocked_aware_drops_groups_waiting_only_on_blocked_tasks(blocked_aware, want):
+    model = _b2q_model()
+    model["blocked_aware"] = blocked_aware
+    conn = _FakeConn(_blocked_answers())
+    live.predict_inflight(conn, model, lookback_min=30)
+    assert {r[6] for r in conn.inserted} == want
+
+
+def test_model_without_blocked_flag_predicts_as_before():
+    model = _b2q_model()
+    assert "blocked_aware" not in model
+    conn = _FakeConn(_blocked_answers())
+    live.predict_inflight(conn, model, lookback_min=30)
+    assert {r[6] for r in conn.inserted} == {"B2*+15m", "B2q*+15m"}
+
+
+def test_days_missing(tmp_path):
+    import datetime as dt
+    d = dt.date(2026, 12, 1)
+    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "2026-12-01.parquet")
+    pd.DataFrame({"a": [1], "blocked_from": [1.0]}).to_parquet(tmp_path / "2026-12-02.parquet")
+    assert live._days_missing(tmp_path, d, d + dt.timedelta(days=2), "blocked_from") == [d]
