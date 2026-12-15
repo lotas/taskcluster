@@ -114,6 +114,7 @@ def test_fit_b2q_factors_and_predict_star_b1_mode():
     f = q.fit_b2q_factors(_b1(), cal, runs)
     assert set(f) == {15, 30, 60, 120}
     assert f[15].loc["__global__", "f50"] == pytest.approx(1.0)
+    assert all((f[c]["f90"] >= q.F90_FLOOR).all() for c in f)  # p90 factor only widens
     out = q.predict_b2q_star(_b1(), f[15], groups, runs, 900.0)
     assert out.loc[1, "p50"] == pytest.approx(raw.loc[1, "p50"])
     assert out.loc[1, "p90"] >= out.loc[1, "p50"] >= 1000.0

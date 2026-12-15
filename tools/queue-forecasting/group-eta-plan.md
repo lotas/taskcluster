@@ -318,6 +318,25 @@ fit and predict never disagree.
 - Offline B2q eval (`group_eta_queueaware.evaluate`) is still not blocked-aware: the offline run cache has no
   `blocked_from`.
 
+### B2q\* under-coverage — 2026-12-10
+
+Bar (user 12-10): try cov90 in [0.85, 0.93], w2x >= 0.60 per checkpoint (Decisions). Offline bench = 
+`group_eta_queueaware eval --blocked-aware --modes b1 [--variants]`, test 11-24..12-05, run cache 11-17..12-08
+re-extracted with `blocked_from` (eval loads only the training window's run days). Reproduces live: week 11-30
+B2q\* try cov90 0.80 / w2x 0.58 (live paired 0.74-0.83 / 0.53-0.61); week 11-23 cov90 0.89.
+
+Miss attribution (try, for groups past their p90: the task that actually finished last):
+- the fitted f90 was < 1 (median 0.89/0.92/0.93/1.0 at +15/30/60/120) and shrank p90: the 4 calibration days were
+  calmer than the test week;
+- `releng-hardware/gecko-t-osx-1500-m4` is the last-finishing queue in 1,184 of ~2,570 misses (next: 203);
+- +15 misses: 60% unscheduled tasks (B1 history); +120: 74% pending tasks (served wait p90 too short under backlog);
+- the task that missed is the one with the largest p90 in only 30% of misses: per-task tails, not a wrong max.
+
+Fix 1 (live since the 12-10 14:50Z fit): `F90_FLOOR = 1.0` in `fit_b2q_factors` (calibration may widen p90, never
+shrink it). Bench try cov90 0.859/0.840/0.823/0.803 -> 0.895/0.868/0.843/0.812, pin90 31.4/43.5/59.4/69.9 ->
+30.6/43.1/58.8/70.0. Fitting on 7 calibration days instead of 4 added nothing. Passes at +15/+30; +60/+120 still short.
+Next: per-queue rolling conformal widening of pending tasks' wait p90 (see todo item 6).
+
 ## Status and next steps (handoff 2026-11-20)
 
 Nothing long-running is in flight; everything is committed (HEAD 97a694eb7f).
@@ -389,4 +408,7 @@ Watch items:
 ## Decisions taken
 - P0 schema + collector restart: approved 11-16.
 - Internal bars for try: cov90 in [0.85, 0.93], w2x >= 0.70 (accepted).
+- Remaining-time bar for in-flight re-estimates (B2*/B2q*), try, per checkpoint: cov90 in [0.85, 0.93], w2x >= 0.60
+  (user 2026-12-10). Lower w2x than the span bar: remaining time has less slack. B2q* live 12-02..12-08: cov90
+  0.74-0.83 (FAIL), w2x 0.53-0.61 (borderline).
 - First audience for P2: the user, who then shares with other teams to get feedback.

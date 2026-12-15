@@ -22,7 +22,7 @@ Group quantile = max over tasks (comonotone, like B2). B2q* = B2q with the B2*
 remaining-time factors (per checkpoint x family, fitted on the last CAL_DAYS of
 training); B2q+ = raw p50, calibrated p90 only. Dependencies are used only for blocked tasks
 (blocked_aware, G4 c: a task whose dependency failed won't run; live since 2026-12-09; the
-offline eval below is not blocked-aware, older run caches have no blocked_from).
+offline eval: `eval --blocked-aware`, needs a run cache extracted since 2026-12-09).
 
 Cache: <data-dir>/runs/<day>.parquet, one row per run (or per task without runs)
 of grouped tasks created that day, with the run's served prediction.
@@ -308,6 +308,10 @@ def calibrated(raw: pd.DataFrame, groups, e, factors) -> pd.DataFrame:
 # Live shadow (scripts/group_eta_live.py, since 2026-12-02): B2q*-b1 only. Queue mode
 # lost on pinball everywhere offline, so unscheduled tasks keep the B2 history quantile.
 LIVE_MODE = "b1"
+# 2026-12-10: the p90 factor only widens. Fitted f90 was 0.89-0.93 at +15..+60 (calm calibration days vs a
+# backlog test week); offline try 11-24..12-05 cov90 0.859/0.840/0.823/0.803 -> 0.895/0.868/0.843/0.812,
+# pinball equal or better at every checkpoint (bench variant B2q*f1; 7-day calibration added nothing).
+F90_FLOOR = 1.0
 
 
 def fit_b2q_factors(b1, cal_groups: pd.DataFrame, cal_runs: pd.DataFrame,
@@ -317,7 +321,8 @@ def fit_b2q_factors(b1, cal_groups: pd.DataFrame, cal_runs: pd.DataFrame,
     out = {}
     for c in inf.CHECKPOINTS_MIN:
         cp, ce = b2q_live(b1, cal_runs, cal_groups, None, c * 60.0, LIVE_MODE, blocked_aware)
-        out[c] = inf.remaining_factors(cp, cal_groups, ce)
+        f = inf.remaining_factors(cp, cal_groups, ce)
+        out[c] = f.assign(f90=f["f90"].clip(lower=F90_FLOOR))
     return out
 
 
@@ -335,7 +340,13 @@ def predict_b2q_star(b1, factors_c: pd.DataFrame, groups: pd.DataFrame, runs_k: 
 # ------------------------------------------------------------------- eval ---
 
 def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
-             families: tuple[str, ...] | None = None, wait_cap: bool = True) -> pd.DataFrame:
+             families: tuple[str, ...] | None = None, wait_cap: bool = True,
+             blocked_aware: bool = False, modes: tuple[str, ...] = UNSCHED_MODES,
+             variants: bool = False) -> pd.DataFrame:
+    """blocked_aware: B2* and B2q* both treat blocked tasks as not running, as live since 2026-12-09
+    (needs blocked_from in both caches: task extracts from 2026-12-04, run extracts from 2026-12-09).
+    variants (2026-12-10, under-coverage work): also B2q*f1 (f90 floored at 1), B2q*c7 (factors on the
+    last 7 training days instead of CAL_DAYS) and B2q*c7f1."""
     t = time.time()
     tasks = g.load_tasks(data_dir)
     gid_codes = {k: i for i, k in enumerate(tasks["task_group_id"].cat.categories)}
@@ -344,7 +355,14 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
     use = groups[groups["usable"]]
     if families:
         use = use[use["repo_family"].astype(str).isin(families)]
-    runs = load_runs(data_dir)
+    # Only the days a test day can touch: its training window (calibration = the last CAL_DAYS of it).
+    lo = min(test_days) - dt.timedelta(days=g.TRAIN_DAYS + 1)
+    runs = load_runs(data_dir, g._days(lo, max(test_days)))
+    if blocked_aware:
+        if "blocked_from" not in runs or "blocked_from" not in known:
+            raise SystemExit("--blocked-aware needs blocked_from in the task and run caches (re-extract with --force)")
+        nb = runs.loc[runs["created"] >= g._ts(min(test_days)), "blocked_from"].notna().sum()
+        print(f"[b2q] blocked-aware: {nb:,} run rows with blocked_from in the test window", flush=True)
     if wait_cap:
         runs = cap_waits(runs)
     runs["gid"] = runs["task_group_id"].astype(str).map(gid_codes).astype("Int64")
@@ -368,13 +386,15 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
         b1 = g.fit_b1(known[known["gid"].isin(tr.index)])
         cal_days = sorted(tr["day"].unique())[-g.CAL_DAYS:]
         cal = tr[tr["day"].isin(cal_days)]
+        cal7 = tr[tr["day"].isin(sorted(tr["day"].unique())[-7:])]
+        crun7 = runs[runs["gid"].isin(cal7.index)]
         ck = known[known["gid"].isin(cal.index)]
         tk = known[known["gid"].isin(test.index)]
         crun = runs[runs["gid"].isin(cal.index)]
         trun = runs[runs["gid"].isin(test.index)]
         static, _ = g.predict_b1(b1, tk)
         static = static.reindex(test.index)
-        f_b2 = inf.fit_b2_factors(b1, cal, ck)
+        f_b2 = inf.fit_b2_factors(b1, cal, ck, blocked_aware)
         for c in inf.CHECKPOINTS_MIN:
             c_s = c * 60.0
             e = test["t_pred"] + c_s - test["t0"]
@@ -382,15 +402,23 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
             if len(live) == 0:
                 continue
             ests = {"B1c-static": static.loc[live],
-                    "B2*": inf.predict_b2_star(b1, f_b2[c], test, tk[tk["gid"].isin(live)], c_s).reindex(live)}
-            for mode in UNSCHED_MODES:
-                cp, ce = b2q_live(b1, crun, cal, stream, c_s, mode)
+                    "B2*": inf.predict_b2_star(b1, f_b2[c], test, tk[tk["gid"].isin(live)], c_s,
+                                               blocked_aware).reindex(live)}
+            for mode in modes:
+                cp, ce = b2q_live(b1, crun, cal, stream, c_s, mode, blocked_aware)
                 fq = inf.remaining_factors(cp, cal, ce)
-                raw, _ = b2q_live(b1, trun, test, stream, c_s, mode)
+                raw, _ = b2q_live(b1, trun, test, stream, c_s, mode, blocked_aware)
                 ests[f"B2q-{mode}"] = raw.reindex(live)
                 ests[f"B2q*-{mode}"] = calibrated(raw, test, e, fq).reindex(live)
                 # B2q+: raw p50 (factor 1), calibrated p90 only
                 ests[f"B2q+-{mode}"] = calibrated(raw, test, e, fq.assign(f50=1.0)).reindex(live)
+                if variants:
+                    ests[f"B2q*f1-{mode}"] = calibrated(raw, test, e, fq.assign(f90=fq["f90"].clip(lower=1.0))).reindex(live)
+                    cp7, ce7 = b2q_live(b1, crun7, cal7, stream, c_s, mode, blocked_aware)
+                    fq7 = inf.remaining_factors(cp7, cal7, ce7)
+                    ests[f"B2q*c7-{mode}"] = calibrated(raw, test, e, fq7).reindex(live)
+                    ests[f"B2q*c7f1-{mode}"] = calibrated(raw, test, e,
+                                                          fq7.assign(f90=fq7["f90"].clip(lower=1.0))).reindex(live)
             base = pd.DataFrame({"day": d, "gid": live, "c_min": c,
                                  "repo_family": test.loc[live, "repo_family"].astype(str).to_numpy(),
                                  "n_known": test.loc[live, "n_known"].to_numpy(),
@@ -437,6 +465,10 @@ def main(argv=None) -> None:
     v.add_argument("--out-dir", type=Path)
     v.add_argument("--no-wait-cap", action="store_true",
                    help="use stored wait predictions as-is (pre-11-24 rows are uncapped)")
+    v.add_argument("--blocked-aware", action="store_true",
+                   help="blocked tasks are not running (as live since 2026-12-09); needs blocked_from in both caches")
+    v.add_argument("--variants", action="store_true", help="also score B2q*f1 / B2q*c7 / B2q*c7f1")
+    v.add_argument("--modes", default=",".join(UNSCHED_MODES), help=f"B2q unscheduled modes, from {UNSCHED_MODES}")
     a = ap.parse_args(argv)
     data_dir = a.data_dir.expanduser()
     if a.cmd == "extract":
@@ -446,7 +478,10 @@ def main(argv=None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     days = g.parse_days(a.test_days)
     fams = tuple(x for x in a.families.split(",") if x) or None
-    P = evaluate(data_dir, days, set(g.DEFAULT_EXCLUDED), a.label, fams, not a.no_wait_cap)
+    modes = tuple(m for m in a.modes.split(",") if m)
+    if not set(modes) <= set(UNSCHED_MODES):
+        raise SystemExit(f"--modes: unknown mode in {modes}")
+    P = evaluate(data_dir, days, set(g.DEFAULT_EXCLUDED), a.label, fams, not a.no_wait_cap, a.blocked_aware, modes, a.variants)
     P.to_parquet(out_dir / "b2q_predictions.parquet", index=False)
     write_report(out_dir / "report-b2q.md", P, days)
     print(f"[b2q] wrote {out_dir / 'report-b2q.md'}")
