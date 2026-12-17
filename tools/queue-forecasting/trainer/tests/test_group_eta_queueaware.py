@@ -200,3 +200,17 @@ def test_queue_wait_widen_apply_only_pending_and_capped():
     out = w.apply(st)
     assert out["wait_p90_s"].tolist() == pytest.approx([300.0, 100.0, 160.0])  # x3; running kept; cap
     assert st["wait_p90_s"].tolist() == [100.0, 100.0, 100.0]  # input untouched
+
+
+def test_queue_wait_widen_backlog_gate_censor_all_and_spec():
+    tau = 100_000.0
+    assert q.parse_widen_spec("2:q80:b:u") == {"window_s": 7200.0, "q": 0.8, "backlog_min": 5, "censor_all": True}
+    # waits 3x p90 but nothing pending past p90: backlog gate keeps k = 1
+    assert q.QueueWaitWiden(_qruns(30, 300.0), 3600.0, backlog_min=5).k_at("q/a", tau) == 1.0
+    assert q.QueueWaitWiden(_qruns(60, 300.0, n_pend=5, pend_elapsed=500.0), 3600.0,
+                            backlog_min=5).k_at("q/a", tau) == pytest.approx(3.0)
+    # censor_all: 30 pending under p90 (0.5) outweigh 10 slow completions at q90
+    r = _qruns(10, 300.0, n_pend=30, pend_elapsed=50.0)
+    assert q.QueueWaitWiden(r, 3600.0).k_at("q/a", tau) == 1.0  # only 10 scores < n_min
+    assert q.QueueWaitWiden(r, 3600.0, censor_all=True).k_at("q/a", tau) == pytest.approx(3.0)
+    assert q.QueueWaitWiden(r, 3600.0, q=0.7, censor_all=True).k_at("q/a", tau) == 1.0

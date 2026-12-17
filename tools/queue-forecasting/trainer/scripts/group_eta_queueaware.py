@@ -189,10 +189,15 @@ QW_BUCKET_S = 600.0  # tau is floored to the live predict tick (10 min)
 
 class QueueWaitWiden:
     def __init__(self, runs: pd.DataFrame, window_s: float, q: float = 0.9,
-                 n_min: int = QW_N_MIN, k_max: float = QW_K_MAX):
+                 n_min: int = QW_N_MIN, k_max: float = QW_K_MAX,
+                 backlog_min: int = 0, censor_all: bool = False):
         """runs: run rows (any task, grouped or not) with task_queue_id, pending, started,
-        resolved, wait_p90_s (capped as served)."""
+        resolved, wait_p90_s (capped as served).
+        backlog_min > 0: k = 1 unless >= backlog_min runs are pending at tau past their p90.
+        censor_all: runs still pending under their p90 also score (elapsed / p90, < 1), so the
+        censored set is not only the misses (less upward bias)."""
         self.window_s, self.q, self.n_min, self.k_max = window_s, q, n_min, k_max
+        self.backlog_min, self.censor_all = backlog_min, censor_all
         r = runs[runs["pending"].notna() & (runs["wait_p90_s"] > 0) & runs["task_queue_id"].notna()]
         self.per = {}
         for qid, x in r.groupby(r["task_queue_id"].astype(str), sort=False):
@@ -219,9 +224,11 @@ class QueueWaitWiden:
             comp = ratio[np.searchsorted(S, tau - self.window_s):np.searchsorted(S, tau, "right")]
             a, b = np.searchsorted(P, tau - DEADLINE_APPROX_S), np.searchsorted(P, tau, "right")
             el = tau - P[a:b]
-            miss = (ST[a:b] > tau) & (RES[a:b] > tau) & (el > P90[a:b])
-            sc = np.concatenate([comp, el[miss] / P90[a:b][miss]])
-            if len(sc) >= self.n_min:
+            waiting = (ST[a:b] > tau) & (RES[a:b] > tau)
+            miss = waiting & (el > P90[a:b])
+            cens = waiting if self.censor_all else miss
+            sc = np.concatenate([comp, el[cens] / P90[a:b][cens]])
+            if len(sc) >= self.n_min and miss.sum() >= self.backlog_min:
                 k = float(np.clip(np.quantile(sc, self.q), 1.0, self.k_max))
         self._memo[key] = k
         return k
@@ -245,6 +252,23 @@ class QueueWaitWiden:
             w = np.where(np.isfinite(cap), np.fmin(w, cap), w)
         s.loc[pen, "wait_p90_s"] = np.fmax(w, s.loc[pen, "wait_p90_s"].to_numpy(float))
         return s
+
+
+def parse_widen_spec(spec: str) -> dict:
+    """'<hours>[:q<pct>][:b][:u]' -> QueueWaitWiden kwargs. b = backlog-only (>= 5 pending runs past
+    their p90 at tau), u = censor_all. Example: '2:q80:b:u'."""
+    parts = spec.split(":")
+    kw = {"window_s": float(parts[0]) * 3600.0}
+    for p_ in parts[1:]:
+        if p_.startswith("q"):
+            kw["q"] = float(p_[1:]) / 100.0
+        elif p_ == "b":
+            kw["backlog_min"] = 5
+        elif p_ == "u":
+            kw["censor_all"] = True
+        else:
+            raise SystemExit(f"--widen-windows: bad part {p_!r} in {spec!r}")
+    return kw
 
 
 # ---------------------------------------------------------------- predict ---
@@ -420,7 +444,7 @@ def predict_b2q_star(b1, factors_c: pd.DataFrame, groups: pd.DataFrame, runs_k: 
 def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
              families: tuple[str, ...] | None = None, wait_cap: bool = True,
              blocked_aware: bool = False, modes: tuple[str, ...] = UNSCHED_MODES,
-             variants: bool = False, widen_windows_h: tuple[float, ...] = ()) -> pd.DataFrame:
+             variants: bool = False, widen_windows_h: tuple[str, ...] = ()) -> pd.DataFrame:
     """blocked_aware: B2* and B2q* both treat blocked tasks as not running, as live since 2026-12-09
     (needs blocked_from in both caches: task extracts from 2026-12-04, run extracts from 2026-12-09).
     variants (2026-12-10, under-coverage work): also B2q*f1 (f90 floored at 1), B2q*c7 (factors on the
@@ -449,7 +473,7 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
     if widen_windows_h:
         tw = time.time()
         qr = runs[["task_queue_id", "pending", "started", "resolved", "wait_p90_s"]]
-        widens = {h: QueueWaitWiden(qr, h * 3600.0) for h in widen_windows_h}
+        widens = {spec: QueueWaitWiden(qr, **parse_widen_spec(spec)) for spec in widen_windows_h}
         print(f"[b2q] queue wait widening, windows {widen_windows_h} h ({time.time() - tw:.0f}s)", flush=True)
     runs["gid"] = runs["task_group_id"].astype(str).map(gid_codes).astype("Int64")
     stream = runs.loc[runs["predicted_at"].notna(),
@@ -510,9 +534,9 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
                     cpw, cew = b2q_live(b1, crun, cal, stream, c_s, mode, blocked_aware, wd)
                     fqw = inf.remaining_factors(cpw, cal, cew)
                     raww, _ = b2q_live(b1, trun, test, stream, c_s, mode, blocked_aware, wd)
-                    ests[f"B2q*f1w{h:g}-{mode}"] = calibrated(
+                    ests[f"B2q*f1w{h}-{mode}"] = calibrated(
                         raww, test, e, fqw.assign(f90=fqw["f90"].clip(lower=F90_FLOOR))).reindex(live)
-                    ests[f"B2q*w{h:g}-{mode}"] = calibrated(raww, test, e, fqw).reindex(live)
+                    ests[f"B2q*w{h}-{mode}"] = calibrated(raww, test, e, fqw).reindex(live)
             base = pd.DataFrame({"day": d, "gid": live, "c_min": c,
                                  "repo_family": test.loc[live, "repo_family"].astype(str).to_numpy(),
                                  "n_known": test.loc[live, "n_known"].to_numpy(),
@@ -562,7 +586,8 @@ def main(argv=None) -> None:
     v.add_argument("--blocked-aware", action="store_true",
                    help="blocked tasks are not running (as live since 2026-12-09); needs blocked_from in both caches")
     v.add_argument("--variants", action="store_true", help="also score B2q*f1 / B2q*c7 / B2q*c7f1")
-    v.add_argument("--widen-windows", default="", help="comma list of hours, e.g. 2,6: QueueWaitWiden variants")
+    v.add_argument("--widen-windows", default="",
+                   help="comma list of QueueWaitWiden specs <hours>[:q<pct>][:b][:u], e.g. 2,2:q80:b:u (parse_widen_spec)")
     v.add_argument("--modes", default=",".join(UNSCHED_MODES), help=f"B2q unscheduled modes, from {UNSCHED_MODES}")
     a = ap.parse_args(argv)
     data_dir = a.data_dir.expanduser()
@@ -577,7 +602,7 @@ def main(argv=None) -> None:
     if not set(modes) <= set(UNSCHED_MODES):
         raise SystemExit(f"--modes: unknown mode in {modes}")
     P = evaluate(data_dir, days, set(g.DEFAULT_EXCLUDED), a.label, fams, not a.no_wait_cap, a.blocked_aware, modes, a.variants,
-                 tuple(float(x) for x in a.widen_windows.split(",") if x))
+                 tuple(x for x in a.widen_windows.split(",") if x))
     P.to_parquet(out_dir / "b2q_predictions.parquet", index=False)
     write_report(out_dir / "report-b2q.md", P, days)
     print(f"[b2q] wrote {out_dir / 'report-b2q.md'}")
