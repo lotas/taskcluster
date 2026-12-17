@@ -3,6 +3,7 @@
  * writes a static index.html + status.html to OUTPUT_DIR every INTERVAL_MS.
  */
 import pg from 'pg';
+import { renderExperiments } from './dashboard/group-eta-experiments.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -2909,6 +2910,7 @@ the original graph will finish: <b>label</b> = latest resolution among tasks cre
 <b>B0</b> history by family &times; size; <b>B1c</b> (default) max over tasks of per-task-name offset quantiles; <b>B1c*</b>
 B1c with per-family calibration (worse than B1c offline and live, kept for comparison). Not shown to users. Internal try bars: cov90 in [${GROUP_TRY_BARS.covLo}, ${GROUP_TRY_BARS.covHi}], w2x &ge; ${GROUP_TRY_BARS.w2x}.</div>
 
+<p><a href="#experiments">View remaining time experiments and decisions ↓</a></p>
 <h2>Pipeline</h2>
 ${renderGroupMeta(g, fitMtime)}
 
@@ -2920,8 +2922,10 @@ ${renderGroupScorecard(g)}
 ${renderGroupTryTrend(g)}
 
 <h2>Try: by group size</h2>
-<div class="meta">Known weak spot: try groups with 200+ tasks are under-covered after calibration (offline cov90 0.78; 0.68 at 1000+). Next step in the plan is per family &times; size calibration.</div>
+<div class="meta">Known weak spot: try groups with 200+ tasks are under-covered after calibration (offline cov90 0.78; 0.68 at 1000+). Size-based calibration did not improve the offline benchmark.</div>
 ${renderGroupTryBySize(g)}
+
+${renderExperiments()}
 
 <h2>Recent groups (last ${GROUP_RECENT_HOURS}h, ${esc(g.primary || '—')})</h2>
 <div class="meta">Times UTC (MM-DD HH:MM). Actual finish cell: green &le; p50, amber &le; p90, red late. Newest first, max 300.</div>

@@ -1,0 +1,546 @@
+{
+  "decision": "Keep B2q* for in-flight estimates. No candidate passed every checkpoint across queue conditions.",
+  "next": "Test the routing rule on a new backlog, keep the upper bound separate and measure when unscheduled tasks become eligible.",
+  "studies": [
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "When should we switch estimators?",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward",
+      "n": 10799,
+      "finding": "Use the combined model below 2,235 other pending M4 runs and the hybrid otherwise. Median accuracy passed 60% at all four checkpoints, but P90 coverage fell to 75.2% at +120. This retrospective split needs independent validation.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.578942,
+          "cov90": 0.851005,
+          "mae": 118.874166,
+          "pin90": 44.24549
+        },
+        {
+          "name": "Hybrid with M4 fallback",
+          "w2x": 0.617928,
+          "cov90": 0.851931,
+          "mae": 114.42907,
+          "pin90": 44.234169
+        },
+        {
+          "name": "Switch by M4 backlog",
+          "w2x": 0.645615,
+          "cov90": 0.839615,
+          "mae": 105.878565,
+          "pin90": 44.975922
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 4694,
+          "name": "Switch by M4 backlog",
+          "w2x": 0.657009,
+          "cov90": 0.866212,
+          "mae": 75.824553,
+          "pin90": 31.272572
+        },
+        {
+          "minutes": 30,
+          "n": 3081,
+          "name": "Switch by M4 backlog",
+          "w2x": 0.644596,
+          "cov90": 0.847777,
+          "mae": 101.341309,
+          "pin90": 42.557505
+        },
+        {
+          "minutes": 60,
+          "n": 1941,
+          "name": "Switch by M4 backlog",
+          "w2x": 0.616692,
+          "cov90": 0.811437,
+          "mae": 140.674928,
+          "pin90": 62.130916
+        },
+        {
+          "minutes": 120,
+          "n": 1083,
+          "name": "Switch by M4 backlog",
+          "w2x": 0.65097,
+          "cov90": 0.751616,
+          "mae": 186.684731,
+          "pin90": 80.503926
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Feature comparison",
+      "title": "Dependency counts, priority and claimed tasks",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward",
+      "n": 10799,
+      "finding": "Each addition uses the same residual model with task states and M4 counts. Counts describe prerequisites, not their identities. The static M4 pool reports claimed tasks only. No capacity figures were available.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.578942,
+          "cov90": 0.851005,
+          "mae": 118.874166,
+          "pin90": 44.24549
+        },
+        {
+          "name": "Residual + states and M4",
+          "w2x": 0.583573,
+          "cov90": 0.78924,
+          "mae": 124.669699,
+          "pin90": 63.772488
+        },
+        {
+          "name": "Add dependency counts",
+          "w2x": 0.585888,
+          "cov90": 0.787758,
+          "mae": 125.615283,
+          "pin90": 62.964847
+        },
+        {
+          "name": "Add priority pressure",
+          "w2x": 0.584499,
+          "cov90": 0.791277,
+          "mae": 123.941544,
+          "pin90": 62.051727
+        },
+        {
+          "name": "Add claimed tasks",
+          "w2x": 0.582276,
+          "cov90": 0.789147,
+          "mae": 125.301197,
+          "pin90": 63.465901
+        },
+        {
+          "name": "All three additions",
+          "w2x": 0.586721,
+          "cov90": 0.78924,
+          "mae": 124.683725,
+          "pin90": 62.248548
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Feature comparison",
+      "title": "Which features help in a backlog?",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward · at least 2,235 other pending M4 runs",
+      "n": 3992,
+      "finding": "Each challenger lost to B2q* under heavy congestion. The median queue had 3,039 very-low-priority runs pending and 86 at higher priorities.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.622996,
+          "cov90": 0.76503,
+          "mae": 159.037103,
+          "pin90": 53.971489
+        },
+        {
+          "name": "Residual + states and M4",
+          "w2x": 0.513026,
+          "cov90": 0.630261,
+          "mae": 201.362306,
+          "pin90": 103.050284
+        },
+        {
+          "name": "Add dependency counts",
+          "w2x": 0.515782,
+          "cov90": 0.628257,
+          "mae": 203.865641,
+          "pin90": 102.376692
+        },
+        {
+          "name": "Add priority pressure",
+          "w2x": 0.500251,
+          "cov90": 0.638778,
+          "mae": 203.754399,
+          "pin90": 98.644711
+        },
+        {
+          "name": "Add claimed tasks",
+          "w2x": 0.487976,
+          "cov90": 0.630762,
+          "mae": 206.722234,
+          "pin90": 103.078942
+        },
+        {
+          "name": "All three additions",
+          "w2x": 0.502004,
+          "cov90": 0.630261,
+          "mae": 205.691187,
+          "pin90": 100.668892
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Feature comparison",
+      "title": "Which features help with less contention?",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward · fewer than 2,235 other pending M4 runs",
+      "n": 6807,
+      "finding": "All three additions together reduced error by 18 minutes versus B2q*. At +120 the combined model still fell short of the coverage target.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.553107,
+          "cov90": 0.901425,
+          "mae": 95.320406,
+          "pin90": 38.541629
+        },
+        {
+          "name": "Residual + states and M4",
+          "w2x": 0.624945,
+          "cov90": 0.882474,
+          "mae": 79.692928,
+          "pin90": 40.737824
+        },
+        {
+          "name": "Add dependency counts",
+          "w2x": 0.627002,
+          "cov90": 0.881299,
+          "mae": 79.72496,
+          "pin90": 39.851568
+        },
+        {
+          "name": "Add priority pressure",
+          "w2x": 0.633906,
+          "cov90": 0.880711,
+          "mae": 77.134886,
+          "pin90": 40.591584
+        },
+        {
+          "name": "Add claimed tasks",
+          "w2x": 0.637579,
+          "cov90": 0.882033,
+          "mae": 77.551413,
+          "pin90": 40.23463
+        },
+        {
+          "name": "All three additions",
+          "w2x": 0.636404,
+          "cov90": 0.882474,
+          "mae": 77.176484,
+          "pin90": 39.71674
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Feature comparison",
+      "title": "Repeat comparison on quieter days",
+      "sample": "Dec 6–7, 2026 through 13:00 UTC · 400 groups · reused sample",
+      "n": 913,
+      "finding": "The combined model improved average accuracy. We already examined these dates, and just 37 groups reached +120. This comparison needs a new holdout.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.672508,
+          "cov90": 0.959474,
+          "mae": 69.241278,
+          "pin90": 26.565557
+        },
+        {
+          "name": "Residual + states and M4",
+          "w2x": 0.670318,
+          "cov90": 0.952903,
+          "mae": 50.251238,
+          "pin90": 26.317426
+        },
+        {
+          "name": "Add dependency counts",
+          "w2x": 0.67908,
+          "cov90": 0.970427,
+          "mae": 49.90226,
+          "pin90": 25.813174
+        },
+        {
+          "name": "Add priority pressure",
+          "w2x": 0.694414,
+          "cov90": 0.953998,
+          "mae": 42.934799,
+          "pin90": 22.793301
+        },
+        {
+          "name": "Add claimed tasks",
+          "w2x": 0.683461,
+          "cov90": 0.952903,
+          "mae": 49.503879,
+          "pin90": 24.159005
+        },
+        {
+          "name": "All three additions",
+          "w2x": 0.715225,
+          "cov90": 0.953998,
+          "mae": 40.861879,
+          "pin90": 22.209563
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Holdout",
+      "title": "Does the hybrid generalize?",
+      "sample": "Dec 6–7, 2026 through 13:00 UTC · 400 groups · no high-backlog observations",
+      "n": 913,
+      "finding": "The hybrid reduced average error but lost a little within 2× accuracy. Pressure features cut error on this quiet sample, yet at +60 minutes only 50.3% were within 2× versus 56.7% for B2q*.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.672508,
+          "cov90": 0.959474,
+          "mae": 69.241278,
+          "pin90": 26.565557
+        },
+        {
+          "name": "Hybrid with M4 fallback",
+          "w2x": 0.669222,
+          "cov90": 0.96057,
+          "mae": 65.405649,
+          "pin90": 26.505206
+        },
+        {
+          "name": "Residual + task states and M4",
+          "w2x": 0.670318,
+          "cov90": 0.952903,
+          "mae": 50.251238,
+          "pin90": 26.317426
+        },
+        {
+          "name": "Residual + M4 queue pressure",
+          "w2x": 0.69989,
+          "cov90": 0.948521,
+          "mae": 41.436516,
+          "pin90": 22.510146
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Stress test",
+      "title": "High M4 backlog",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward · at least 2,235 other pending M4 runs",
+      "n": 3992,
+      "finding": "The pressure model missed long waits. Its P90 covered only 63.4% of observations. The hybrid kept the baseline for unfinished M4 work and performed best here.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.622996,
+          "cov90": 0.76503,
+          "mae": 159.037103,
+          "pin90": 53.971489
+        },
+        {
+          "name": "Hybrid with M4 fallback",
+          "w2x": 0.661323,
+          "cov90": 0.766533,
+          "mae": 154.820216,
+          "pin90": 53.943671
+        },
+        {
+          "name": "Residual + task states and M4",
+          "w2x": 0.513026,
+          "cov90": 0.630261,
+          "mae": 201.362306,
+          "pin90": 103.050284
+        },
+        {
+          "name": "Residual + M4 queue pressure",
+          "w2x": 0.475952,
+          "cov90": 0.633517,
+          "mae": 212.508273,
+          "pin90": 102.320488
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Development",
+      "title": "Lower M4 backlog",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward · fewer than 2,235 other pending M4 runs",
+      "n": 6807,
+      "finding": "Queue pressure helped when fewer tasks were waiting. The split uses the upper quartile of the development input, including warm-up days.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.553107,
+          "cov90": 0.901425,
+          "mae": 95.320406,
+          "pin90": 38.541629
+        },
+        {
+          "name": "Hybrid with M4 fallback",
+          "w2x": 0.592478,
+          "cov90": 0.902013,
+          "mae": 90.741476,
+          "pin90": 38.539983
+        },
+        {
+          "name": "Residual + task states and M4",
+          "w2x": 0.624945,
+          "cov90": 0.882474,
+          "mae": 79.692928,
+          "pin90": 40.737824
+        },
+        {
+          "name": "Residual + M4 queue pressure",
+          "w2x": 0.635963,
+          "cov90": 0.879389,
+          "mae": 75.95817,
+          "pin90": 40.308784
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Development",
+      "title": "Queue pressure across all conditions",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward",
+      "n": 10799,
+      "finding": "Across both regimes the hybrid improved median accuracy. Adding queue pressure to the residual model increased average error.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.578942,
+          "cov90": 0.851005,
+          "mae": 118.874166,
+          "pin90": 44.24549
+        },
+        {
+          "name": "Hybrid with M4 fallback",
+          "w2x": 0.617928,
+          "cov90": 0.851931,
+          "mae": 114.42907,
+          "pin90": 44.234169
+        },
+        {
+          "name": "Residual + task states and M4",
+          "w2x": 0.583573,
+          "cov90": 0.78924,
+          "mae": 124.669699,
+          "pin90": 63.772488
+        },
+        {
+          "name": "Residual + M4 queue pressure",
+          "w2x": 0.576813,
+          "cov90": 0.788499,
+          "mae": 126.435808,
+          "pin90": 63.23227
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Feature comparison",
+      "title": "Which checkpoint features helped?",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward",
+      "n": 10799,
+      "finding": "Task states improved the residual model. Queue concentration added little. The hybrid keeps the baseline upper bound and falls back to B2q* when M4 tasks remain.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.578942,
+          "cov90": 0.851005,
+          "mae": 118.874166,
+          "pin90": 44.24549
+        },
+        {
+          "name": "Direct LightGBM",
+          "w2x": 0.530512,
+          "cov90": 0.793962,
+          "mae": 134.805675,
+          "pin90": 67.464003
+        },
+        {
+          "name": "Residual LightGBM",
+          "w2x": 0.550977,
+          "cov90": 0.792018,
+          "mae": 130.663439,
+          "pin90": 64.914642
+        },
+        {
+          "name": "Residual + task states",
+          "w2x": 0.575238,
+          "cov90": 0.78924,
+          "mae": 126.390622,
+          "pin90": 63.159931
+        },
+        {
+          "name": "States + queue concentration",
+          "w2x": 0.574868,
+          "cov90": 0.78674,
+          "mae": 126.425714,
+          "pin90": 62.631362
+        },
+        {
+          "name": "States + M4 counts",
+          "w2x": 0.583573,
+          "cov90": 0.78924,
+          "mae": 124.669699,
+          "pin90": 63.772488
+        },
+        {
+          "name": "States + progress",
+          "w2x": 0.580795,
+          "cov90": 0.785814,
+          "mae": 125.152372,
+          "pin90": 63.201967
+        },
+        {
+          "name": "All feature blocks",
+          "w2x": 0.58348,
+          "cov90": 0.78748,
+          "mae": 124.871604,
+          "pin90": 62.916508
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Diagnostic only",
+      "title": "What if one component were known perfectly?",
+      "sample": "Dec 1, 4, 6 and partial Dec 7, 2026 · fixed calibration",
+      "n": 4298,
+      "finding": "Knowing unscheduled finish times gave the largest improvement. These scenarios use future outcomes, overlap and cannot be deployed or added together.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.602373,
+          "cov90": 0.908795,
+          "mae": 101.900136,
+          "pin90": 33.919016
+        },
+        {
+          "name": "Known pending waits",
+          "w2x": 0.652164,
+          "cov90": 0.913448,
+          "mae": 87.845577,
+          "pin90": 28.548234
+        },
+        {
+          "name": "Known running durations",
+          "w2x": 0.705212,
+          "cov90": 0.916007,
+          "mae": 98.712591,
+          "pin90": 32.292912
+        },
+        {
+          "name": "Known unscheduled finishes",
+          "w2x": 0.781526,
+          "cov90": 0.955328,
+          "mae": 44.479246,
+          "pin90": 16.593843
+        },
+        {
+          "name": "Known M4 finishes",
+          "w2x": 0.713122,
+          "cov90": 0.945091,
+          "mae": 51.835184,
+          "pin90": 20.216672
+        }
+      ]
+    }
+  ]
+}

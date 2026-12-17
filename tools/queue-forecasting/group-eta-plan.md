@@ -412,3 +412,35 @@ Watch items:
   (user 2026-12-10). Lower w2x than the span bar: remaining time has less slack. B2q* live 12-02..12-08: cov90
   0.74-0.83 (FAIL), w2x 0.53-0.61 (borderline).
 - First audience for P2: the user, who then shares with other teams to get feedback.
+
+## Experiment history on the Group ETA dashboard
+
+The source for `groups.html#experiments` is [group-eta-experiments.json](src/dashboard/group-eta-experiments.json). The generator reads it on every page build. The history is independent of database queries, temporary training files and the live scorecard.
+
+For each experiment, prepend a study with the run date, type, question, evaluation dates, checkpoint count, conclusion and paired rows. Put B2q* first. Use fractions for within-2× and P90 coverage and minutes for mean absolute error of the median ETA (MAE) and P90 pinball loss. Report whether the dates were already examined. Never pool oracle scores with candidates. Include an optional checkpoints list for a candidate with its name, minutes since prediction, observation count and metrics. Update the decision and next experiment, then run `node --test test/group-eta-experiments.test.js`.
+
+### 2026-12-17 · priority and dependency counts
+
+All trials use try groups, the ran label, blocked-aware B2q*f1-b1, a 60-second scoring floor and expanding daily folds with two intervening days. Nov 24–26 supplied initial history, Nov 27–Dec 5 was development, and Dec 6–7 before 13:00 UTC was first used to check the hybrid and then reused for exploratory comparisons. Dec 1 and 4 matched the historical benchmark on 3,385 control observations. Dates refer to the group's creation day.
+
+The original cache omits dependency edges. Fan-in counts use tasks created by the initial forecast and distinguish tasks that have never been pending and are not known blocked. They do not establish the critical path. The M4 context cache supplies priority at pending. Hardware snapshots provide claimed tasks only, with a 15-minute freshness limit. The comparison includes these observations and missingness flags. M4 pool capacity is unavailable.
+
+Reproduction from trainer/ uses the Python trainer environment and the original Dec 10 cache. Use a temporary output directory and the host's normal resource limits. Run one step at a time with single-thread numeric libraries. All output files are offline. The sorted task cache determines group codes. Do not join artifacts from different cache revisions.
+
+```bash
+data=~/qf-group-eta
+ref=$data/b2q-bench-qw2/b2q_predictions.parquet
+out=$(mktemp -d)
+p=$out/final.parquet
+python -m scripts.group_eta_replay "$data" 2026-12-01,2026-12-04,2026-12-06,2026-12-07 '2026-12-10 13:00' "$out/replay.parquet"
+python -m scripts.group_eta_validate "$p" --reference "$ref" --replay "$out/replay.parquet"
+python -m scripts.group_eta_queue_features --data-dir "$data" --predictions "$p" --active --output "$out/active.parquet"
+python -m scripts.group_eta_pressure --data-dir "$data" --predictions "$p" --output "$out/pressure.parquet"
+python -m scripts.group_eta_validate "$p" --active "$out/active.parquet" --pressure "$out/pressure.parquet"
+python -m scripts.group_eta_dependencies "$data" "$p" "$out/deps.parquet"
+python -m scripts.group_eta_capacity --data-dir "$data" --predictions "$p" --output "$out/capacity.parquet"
+python -m scripts.group_eta_feature_comparison "$p" "$out/features.csv" "$out/active.parquet" "$out/pressure.parquet" "$out/deps.parquet" "$out/capacity.parquet"
+python -m scripts.group_eta_route "$out/final.scores.csv" "$out/features.csv" "$out/route.csv"
+```
+
+The retrospective route selects the combined residual model below 2,235 other pending M4 runs and the hybrid otherwise. Its score is a checkpoint-count weighted average on disjoint slices with matching reference scores. The threshold came from the development input upper quartile. Validate on unseen congested days before considering it for shadow evaluation. Preserve the upper bound as a separate experiment.

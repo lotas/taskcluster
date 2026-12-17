@@ -71,7 +71,7 @@ def join_features(rows: pd.DataFrame, extra: pd.DataFrame) -> tuple[pd.DataFrame
 
 
 def fit_predict(
-    rows: pd.DataFrame, extra_features: list[str] | None = None
+    rows: pd.DataFrame, extra_features: list[str] | None = None, *, estimators=(DIRECT, RESIDUAL)
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     target = np.log((rows["span"] - rows["e"]).clip(lower=MIN_REMAINING_S))
     baseline_log = np.log(rows[list(QUANTILES)].sub(rows["e"], axis=0).clip(lower=MIN_REMAINING_S))
@@ -85,7 +85,7 @@ def fit_predict(
         held_out = rows.loc[test]
         predictions.append(held_out.assign(estimator=BASELINE))
         folds.append({"day": day.date(), "n_train": int(train.sum()), "n_test": len(held_out)})
-        for estimator in (DIRECT, RESIDUAL):
+        for estimator in estimators:
             spans = {}
             for column, alpha in QUANTILES.items():
                 offset = baseline_log[column] if estimator == RESIDUAL else pd.Series(0.0, index=rows.index)
