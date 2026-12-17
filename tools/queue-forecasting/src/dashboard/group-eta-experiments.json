@@ -1,7 +1,235 @@
 {
   "decision": "Keep B2q* in flight. Predicting the probability of finishing by each deadline improved median accuracy in all three replays. Quiet periods still have overly conservative upper bounds.",
-  "next": "Freeze the deadline model and the late M4 adjustment. Compare both against as-of predictions on fresh quiet and congested weeks, including changes in projected finish time.",
+  "next": "Verify C1 and C1m shadow inputs on fresh quiet and congested weeks. Preserve older congestion examples when refreshing the model.",
   "studies": [
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Do future M4 backlog estimates improve group ETA?",
+      "sample": "Nov 27–Dec 5, 2026 · matched short-history daily folds",
+      "n": 10799,
+      "finding": "Predicting changes in M4 backlog beat carrying the current count forward at all four horizons. Feeding those forecasts into a group model trained from Nov 24 increased mean error by 1.1 minutes. Keep the frozen candidate with its longer training history.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.5789424946754329,
+          "cov90": 0.8510047226595056,
+          "mae": 118.87416602051991,
+          "pin90": 44.24549046066576
+        },
+        {
+          "name": "Short-history deadline model",
+          "w2x": 0.5845911658486896,
+          "cov90": 0.8336883044726363,
+          "mae": 122.74114603826614,
+          "pin90": 50.188614939405326
+        },
+        {
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.5842207611815909,
+          "cov90": 0.8303546624687471,
+          "mae": 123.85624433242889,
+          "pin90": 49.94530618639302
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 4694,
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.6337878142309331,
+          "cov90": 0.8764380059650618,
+          "mae": 83.6245541369589,
+          "pin90": 33.86561791077008
+        },
+        {
+          "minutes": 30,
+          "n": 3081,
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.6037000973709834,
+          "cov90": 0.8519961051606622,
+          "mae": 114.95204168948634,
+          "pin90": 44.82187684697161
+        },
+        {
+          "minutes": 60,
+          "n": 1941,
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.5255023183925811,
+          "cov90": 0.7774343122102009,
+          "mae": 167.5752912007983,
+          "pin90": 68.20915543194684
+        },
+        {
+          "minutes": 120,
+          "n": 1083,
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.41920590951061865,
+          "cov90": 0.6638965835641736,
+          "mae": 245.20687420217698,
+          "pin90": 101.48105057689295
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Do future M4 backlog estimates help on quiet days?",
+      "sample": "Dec 6–7, 2026 · matched short-history daily folds",
+      "n": 913,
+      "finding": "Error fell by less than a minute. Coverage remained above target. This small sample has been used for other experiments.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.6725082146768894,
+          "cov90": 0.9594742606790799,
+          "mae": 69.24127831735026,
+          "pin90": 26.5655574349107
+        },
+        {
+          "name": "Short-history deadline model",
+          "w2x": 0.7776560788608982,
+          "cov90": 0.9605695509309967,
+          "mae": 32.21658187942984,
+          "pin90": 19.96347472495087
+        },
+        {
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.778751369112815,
+          "cov90": 0.9616648411829135,
+          "mae": 31.539405213782302,
+          "pin90": 19.83438643119836
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 400,
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.8275,
+          "cov90": 0.945,
+          "mae": 24.220058013427767,
+          "pin90": 15.60764251725243
+        },
+        {
+          "minutes": 30,
+          "n": 289,
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.8166089965397924,
+          "cov90": 0.9826989619377162,
+          "mae": 27.331069937366244,
+          "pin90": 17.992655724237984
+        },
+        {
+          "minutes": 60,
+          "n": 187,
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.6363636363636364,
+          "cov90": 0.9679144385026738,
+          "mae": 39.92538541492853,
+          "pin90": 22.120336132112065
+        },
+        {
+          "minutes": 120,
+          "n": 37,
+          "name": "Short history + M4 backlog forecasts",
+          "w2x": 0.6756756756756757,
+          "cov90": 0.9459459459459459,
+          "mae": 101.15479649517992,
+          "pin90": 68.3610119938756
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Do bottleneck predictions improve ETA when added as a correction?",
+      "sample": "Nov 30–Dec 5, 2026 · daily walk-forward · subset after warm-up",
+      "n": 8869,
+      "finding": "The models identified likely M4 finishers and predicted the fraction of waiting tasks starting within 30 minutes. A second model adjusting the median made ETA worse, including with no extra signals. Keep the original C1m rule.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.577292,
+          "cov90": 0.829519,
+          "pin90": 45.058735,
+          "mae": 128.787747
+        },
+        {
+          "name": "C1m frozen rule",
+          "w2x": 0.6953433307024467,
+          "cov90": 0.9077686323148044,
+          "mae": 105.25560679383462,
+          "pin90": 32.031707236102505
+        },
+        {
+          "name": "Median correction only",
+          "w2x": 0.5551922426429136,
+          "cov90": 0.9077686323148044,
+          "mae": 139.20185225123168,
+          "pin90": 32.03260396706279
+        },
+        {
+          "name": "Correction with finishers",
+          "w2x": 0.5527116924117713,
+          "cov90": 0.9077686323148044,
+          "mae": 142.23419624148838,
+          "pin90": 32.03433833601263
+        },
+        {
+          "name": "Correction with readiness and starts",
+          "w2x": 0.5657909572668847,
+          "cov90": 0.9077686323148044,
+          "mae": 138.0794503400652,
+          "pin90": 32.0349780767014
+        },
+        {
+          "name": "Correction with all signals",
+          "w2x": 0.5621828842034051,
+          "cov90": 0.9077686323148044,
+          "mae": 139.52159799208488,
+          "pin90": 32.03610860390775
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 3882,
+          "name": "C1m frozen rule",
+          "w2x": 0.6950025759917569,
+          "cov90": 0.9229778464708913,
+          "mae": 71.21493671882376,
+          "pin90": 23.896605973700552
+        },
+        {
+          "minutes": 30,
+          "n": 2507,
+          "name": "C1m frozen rule",
+          "w2x": 0.694854407658556,
+          "cov90": 0.9018747506980455,
+          "mae": 98.42235003373018,
+          "pin90": 32.01803930508844
+        },
+        {
+          "minutes": 60,
+          "n": 1556,
+          "name": "C1m frozen rule",
+          "w2x": 0.6915167095115681,
+          "cov90": 0.8984575835475579,
+          "mae": 145.91015733302268,
+          "pin90": 40.91147935365564
+        },
+        {
+          "minutes": 120,
+          "n": 924,
+          "name": "C1m frozen rule",
+          "w2x": 0.7045454545454546,
+          "cov90": 0.8755411255411255,
+          "mae": 198.34908654469743,
+          "pin90": 51.29339899885572
+        }
+      ]
+    },
     {
       "date": "2026-12-17",
       "kind": "Exploratory",

@@ -7,6 +7,7 @@ import { createTaskCache } from './cache.js';
 import { createPool, upsertTask, upsertTaskRun, enrichTask, getUnenrichedTaskIds } from './db.js';
 import { taskDefToEnrichment } from './task-enrichment.js';
 import { createQueueCounter } from './queue-counts.js';
+import { queueSamples } from './queue-samples.js';
 import { createErrorLog } from './error-log.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -86,8 +87,13 @@ function failOnAuthError(err, context) {
 }
 
 // --- Queue Pending Counter --- (see src/queue-counts.js for the 2026-10-29 incident)
+const samples = process.env.QF_M4_API_COUNTS === '1' ? queueSamples(pool, logError) : null;
 const queueCounter = createQueueCounter({
-  fetchCounts: taskQueueId => queueClient.taskQueueCounts(taskQueueId),
+  fetchCounts: async taskQueueId => {
+    const counts = await queueClient.taskQueueCounts(taskQueueId);
+    samples?.record(taskQueueId, counts);
+    return counts;
+  },
   logError,
   onFetchError: (err, context) => {
     if (isAuthFailure(err)) {
@@ -101,6 +107,7 @@ const queueCounter = createQueueCounter({
 
 async function syncAllQueueCounts() {
   const res = await queueCounter.sync();
+  if (!res.skipped) await samples?.flush();
   if (!res.skipped && res.evicted > 0) {
     console.log(`[queue-counts] sync: ${res.synced} queues, ${res.failed} failed, ${res.evicted} idle evicted`);
   }

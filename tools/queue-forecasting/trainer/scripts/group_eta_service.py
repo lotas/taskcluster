@@ -19,7 +19,7 @@ def snapshot_target(runs, timestamps, horizon=3600):
         starts, timestamps, side="right")
 
 
-def window(root, start, end, run_file, worker_file):
+def window(root, start, end, run_file, worker_file, *, frequency="h"):
     cache_end = pd.Timestamp(run_file.stem.split("_")[4], tz="UTC")
     cache_start = pd.Timestamp(run_file.stem.split("_")[3], tz="UTC")
     if end >= cache_end or start < cache_start + pd.Timedelta(hours=2):
@@ -28,7 +28,7 @@ def window(root, start, end, run_file, worker_file):
     from scripts.group_eta_capacity import checkpoint_capacity
     runs = read_m4(root / run_file, RUN_COLUMNS)
     workers = read_m4(root / worker_file, WORKER_COLUMNS)
-    dates = pd.date_range(start, end, freq="h", inclusive="left")
+    dates = pd.date_range(start, end, freq=frequency, inclusive="left")
     ts = (dates - pd.Timestamp(0, tz="UTC")).total_seconds().to_numpy()
     points = pd.DataFrame({"gid": range(len(ts)), "c_min": 0, "tau": ts})
     block = checkpoint_capacity(points, runs, workers, run_start=cache_start.timestamp(),
@@ -65,6 +65,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--cache", type=Path, default=CACHE_DIR)
+    parser.add_argument("--frequency", choices=["h", "15min"], default="h")
     args = parser.parse_args()
     frames = []
     # End one hour before each cache boundary so even an event exactly at
@@ -79,7 +80,7 @@ def main():
                               "later":"2026-12-08"}[name], tz="UTC")
         frame = window(args.cache, start, stop - pd.Timedelta(hours=1),
                        Path(f"queue_context_runs_{first}T223000_{end}T000000_rfv1.parquet"),
-                       Path(f"worker_counts_{first}T220000_{end}T000000.parquet"))
+                       Path(f"worker_counts_{first}T220000_{end}T000000.parquet"), frequency=args.frequency)
         frames.append(frame.assign(period=name))
     full = pd.concat(frames, ignore_index=True)
     full.to_csv(args.output, index=False)

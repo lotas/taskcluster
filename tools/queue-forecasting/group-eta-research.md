@@ -89,3 +89,50 @@ python -m scripts.group_eta_visibility "${history[0]}" "$old/flags.parquet" --le
 python -m scripts.group_eta_visibility "${later[0]}" "$out/flags.parquet"
 python -m scripts.group_eta_sensitivity "$out/screened" --absolute "$out/absolute" --saved "${saved[@]}" --flags "$old/flags.parquet" "$out/flags.parquet" --history "${history[@]}" --later "${later[@]}"
 ```
+
+## December 17 follow-up · readiness, last finishers and future backlog
+
+[Shadow runbook and reproduction commands](group-eta-shadow.md). The candidate is frozen. These experiments do not change its predictions.
+
+### Auxiliary targets
+
+For each active try checkpoint, predict the fraction of unscheduled tasks entering pending within 30 minutes, the fraction of pending tasks starting in that window, and whether an M4 or currently unscheduled task finishes last. Use 50-tree regressors clipped to [0,1] on the C1 feature set. Compare mean squared error to the past checkpoint-specific average. Compute labels separately from features. A group contributes once per eligible checkpoint, independent of the number of tasks. A last finisher matches the original group end to one millisecond. Count M4 if any tied winner is M4 and omit ambiguous state ties. The readiness proxy uses first pending, which can include terminal exceptions. These are graph-level diagnostics. They do not identify the specific dependency that will become ready.
+
+| Development target | Checkpoints | Historical rate MSE | Model MSE |
+|---|---:|---:|---:|
+| Ready within 30 min | 6,591 | .1351 | .0543 |
+| Pending to started within 30 min | 4,619 | .1662 | .0805 |
+| Ready within 30 min, M4 | 1,624 | .2305 | .1058 |
+| Pending to started within 30 min, M4 | 2,530 | .1174 | .0660 |
+| M4 among last finishers | 10,799 | .1871 | .0451 |
+| Unscheduled finishes last | 10,737 | .2193 | .0389 |
+
+The last two binary outcomes use Brier scores. A second median regression using only checkpoint and C1 quantiles performed poorly on Nov 30–Dec 5, the first period with 1,000 mature training rows after the embargo. On 8,869 observations C1m scored 69.5% within 2× and 105.3 minutes MAE. The correction alone reached 55.5% and 139.2 minutes. With all six out-of-fold auxiliary forecasts it reached 56.2% and 139.5 minutes. Reject this correction. The same inputs may still help with bottleneck explanations. Revisit separate task-level readiness models once historical dependency edges are available.
+
+### M4 backlog forecast
+
+Use 15-minute observations from the service caches. Fit daily on past snapshots whose forecast horizon ended before the current UTC day, including earlier windows. Use priority depth, claims, recent start rates, previous-hour backlog and hour of day. The table shows mean absolute error in very-low-priority pending task counts. Persistence carries the current count forward. Predicting change adds an estimated signed difference to the current count and clips at zero.
+
+| Period | Minutes ahead | Observations | Persistence | Direct level | Predict change |
+|---|---:|---:|---:|---:|---:|
+| Nov 24–Dec 7 | 15 | 1,339 | 47.3 | 172.2 | 38.7 |
+| | 30 | 1,338 | 82.2 | 194.5 | 68.4 |
+| | 60 | 1,336 | 139.9 | 245.8 | 122.3 |
+| | 120 | 1,332 | 232.0 | 339.6 | 210.2 |
+| Dec 8–14 | 15 | 667 | 21.9 | 20.9 | 18.2 |
+| | 30 | 666 | 37.2 | 33.5 | 31.0 |
+| | 60 | 664 | 61.1 | 53.1 | 49.1 |
+| | 120 | 660 | 98.2 | 69.5 | 67.3 |
+
+The change model beat persistence at all eight comparisons. Horizons overlap and the later window was quiet. These are task-queue observations with no new group labels.
+
+### Matched forecast ablation
+
+Join the latest quarter-hour forecast no later than each checkpoint with a 15-minute maximum age. Keep only the four predicted changes. All 17,167 rows including training warm-up matched. Fit two absolute deadline models from Nov 24 onward with identical rows, folds, seeds and feature blocks except for the four added columns. Neither uses the M4 clearance floor.
+
+| Evaluation | Control within 2× | With forecasts | Control MAE | With forecasts |
+|---|---:|---:|---:|---:|
+| Development | 58.46% | 58.42% | 122.7 min | 123.9 min |
+| Quiet | 77.77% | 77.88% | 32.2 min | 31.5 min |
+
+Reject this feature addition for now. Development P90 coverage also fell from 83.4% to 83.0%. The short-history control was far behind the earlier full-history result of 69.6% accuracy and 95.8 minutes. Preserve older congestion episodes and recheck performance before adopting a rolling fit. The experiment does not establish the effect of backlog forecasts on a full-history model. Earlier forecast inputs are missing for part of that archive.

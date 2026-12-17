@@ -51,6 +51,15 @@ def stacked(x, thresholds):
     return np.column_stack([repeated, thresholds.ravel()])
 
 
+def train_classifier(x, offsets, y, train, names="auto"):
+    model = lgb.LGBMClassifier(objective="binary", learning_rate=.07, n_estimators=80,
+                              num_leaves=31, min_child_samples=200, random_state=SEED,
+                              n_jobs=1, verbosity=-1, force_col_wise=True,
+                              monotone_constraints=[0] * x.shape[1] + [1])
+    model.fit(stacked(x[train], offsets[train]), (y[train, None] <= offsets[train]).ravel(), feature_name=names)
+    return model
+
+
 def predict(rows, valid, out_dir, *, absolute=False):
     anchor = (rows.p50 - rows.e).clip(lower=MIN_REMAINING_S)
     p90 = (rows.p90 - rows.e).clip(lower=MIN_REMAINING_S)
@@ -70,11 +79,7 @@ def predict(rows, valid, out_dir, *, absolute=False):
         test = test & valid
         if not test.any():
             continue
-        model = lgb.LGBMClassifier(objective="binary", learning_rate=.07, n_estimators=80,
-                                  num_leaves=31, min_child_samples=200, random_state=SEED,
-                                  n_jobs=1, verbosity=-1, force_col_wise=True,
-                                  monotone_constraints=[0] * x.shape[1] + [1])
-        model.fit(stacked(x[train], offsets[train]), (y[train, None] <= offsets[train]).ravel())
+        model = train_classifier(x, offsets, y, train)
         grid = np.broadcast_to(grid_offsets.astype(np.float32), (test.sum(), len(grid_offsets)))
         probs = model.booster_.predict(stacked(x[test], grid), num_threads=1).reshape(grid.shape)
         estimates = forecast(probs, anchor[test].to_numpy(), grid_offsets)

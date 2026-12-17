@@ -1,4 +1,5 @@
 # Task-Group ETA — Fast-Path Plan
+See the [C1 pilot handoff](group-eta-shadow.md) for deployment status, reproducibility, evaluation and rollback.
 
 See the [December 17 deadline experiments](group-eta-research.md) and [Queue and Worker Manager capacity review](group-eta-signals.md). Keep B2q* serving pending independent quiet and congested replays.
 

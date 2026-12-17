@@ -37,3 +37,9 @@ The [local scheduling SQL](../../db/versions/0093.yml) orders visible work by pr
 4. Validate on complete calendar days separated into quiet, rising, saturated and recovering conditions. Retain a later untouched incident as the final test. Evaluate actual ETAs separately from task start-rate prediction.
 
 As of this review the local tracking ref dates to April 28. The available upstream API files were checked independently. No fetch, rebase, service restart or credential change was made.
+
+## December 17 pilot
+
+Run `node scripts/group_eta_workers.js` once from tools/queue-forecasting for an anonymous M4 inventory. It uses the Firefox CI root by default, requests up to five pages, deduplicates worker identities in memory, excludes quarantined workers from activity and prints aggregate counts only. No periodic worker polling is installed. The sandbox could not resolve the deployment hostname, so availability and scopes remain unverified. Compare 1h and 6h active counts against task starts and claims. Record missing data separately and avoid interpreting worker totals as free slots.
+
+The [shadow pilot](group-eta-shadow.md) includes an opt-in M4 sampler for pending and claimed counts from the same existing API response. Keep it separate from counts reconstructed by the worker counter. Compare aligned timestamps and quantify stale or absent samples before using these inputs for prediction.

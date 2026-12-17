@@ -43,6 +43,8 @@ const TARGETS = [
   { table: 'queue_forecast_worker_counts',   column: 'sampled_at' },
   { table: 'queue_forecast_group_predictions_shadow', column: 'predicted_at' },
   { table: 'queue_forecast_run_predictions_shadow',   column: 'predicted_at' },
+  { table: 'queue_forecast_c1_shadow', column: 'predicted_at', optional: true },
+  { table: 'queue_forecast_api_counts', column: 'sampled_at', optional: true },
 ];
 
 // Batched delete by physical row id (ctid). The cutoff filter uses each
@@ -86,6 +88,10 @@ async function tick() {
   try {
     for (const target of TARGETS) {
       try {
+        if (target.optional) {
+          const check = await pool.query('SELECT to_regclass($1) IS NOT NULL AS present', [target.table]);
+          if (!check.rows[0].present) continue;
+        }
         const { deleted, batches } = await trimTarget(target, RETENTION_DAYS, BATCH_SIZE);
         console.log(`[retention] ${target.table}: deleted ${deleted} row(s) in ${batches} batch(es)`);
       } catch (e) {
