@@ -72,7 +72,8 @@ def evaluate(rows):
     heavy = scores.m4_pressure_other_pending_count.ge(2235)
     for name, mask in [("development", dev), ("high", dev & heavy),
                        ("normal", dev & ~heavy), ("follow-up", ~dev)]:
-        yield summary(scores[mask]).assign(period=name)
+        if mask.any():
+            yield summary(scores[mask]).assign(period=name)
 
 
 def main():

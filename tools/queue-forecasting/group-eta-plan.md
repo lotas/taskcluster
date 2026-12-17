@@ -1,5 +1,7 @@
 # Task-Group ETA — Fast-Path Plan
 
+See the [December 17 deadline experiments](group-eta-research.md) and [Queue and Worker Manager capacity review](group-eta-signals.md). Keep B2q* serving pending independent quiet and congested replays.
+
 Date: 2026-11-16 (updated 2026-11-20). Status: P0-P2 live; see "Status and next steps". Owner: ykurmyza.
 
 Goal: produce *internal* group-completion estimates (p50/p90 ranges) as soon as
@@ -444,3 +446,16 @@ python -m scripts.group_eta_route "$out/final.scores.csv" "$out/features.csv" "$
 ```
 
 The retrospective route selects the combined residual model below 2,235 other pending M4 runs and the hybrid otherwise. Its score is a checkpoint-count weighted average on disjoint slices with matching reference scores. The threshold came from the development input upper quartile. Validate on unseen congested days before considering it for shadow evaluation. Preserve the upper bound as a separate experiment.
+
+### Dec 17 · M4 backlog clearance and queue position
+
+Follow the preceding reproduction steps first, using the same data, output directory and prediction file. Run from trainer/ under the same single-thread limits.
+
+```bash
+python -m scripts.group_eta_ahead --data-dir "$data" --predictions "$p" --output "$out/ahead.parquet"
+python -m scripts.group_eta_hardware "$out/hardware.csv" --saved "$out/hw.parquet" --predictions "$p" --features "$out/active.parquet" "$out/pressure.parquet" "$out/deps.parquet" "$out/capacity.parquet" --ahead "$out/ahead.parquet"
+```
+
+Freeze `backlog-claims` for independent evaluation. Keep the previously routed P50, and use B2q*f1 P90 floored at P50. If a group has pending M4 work, recent positive claimed count C, and M4 very-low backlog B >= 10 C, also floor P90 at elapsed + 7200 B / max(1, S) seconds, where S is very-low starts over the past two hours. Cap only this extra floor at 24 hours from graph creation. This estimates queue clearance and can overstate the wait for an individual task. Compare with `position-claims` using the same-priority prefix through the group's last pending very-low M4 task. Its arrival order breaks ties by task and run IDs. Worker snapshots must be at most 15 minutes old. Historical C comes from runs observed started and unresolved in the collector. Check its agreement with the queue API before changing sources. Worker identities and physical capacity are unnecessary for this rule.
+
+On 10,799 development observations the claimed gate gave 64.6% within 2×, 88.6% coverage, MAE 105.9 and pin90 40.9 minutes. Position instead gave pin90 43.3 minutes. The gate passed pooled checkpoint targets but missed coverage on Dec 2 and 3. On the 913 quiet follow-up observations coverage was 96.1%, and +60 within 2× was 56.1%. No promotion. The threshold and window were examined on development data. Validate separately on new quiet and congested days.

@@ -1,7 +1,727 @@
 {
-  "decision": "Keep B2q* for in-flight estimates. No candidate passed every checkpoint across queue conditions.",
-  "next": "Test the routing rule on a new backlog, keep the upper bound separate and measure when unscheduled tasks become eligible.",
+  "decision": "Keep B2q* in flight. Predicting the probability of finishing by each deadline improved median accuracy in all three replays. Quiet periods still have overly conservative upper bounds.",
+  "next": "Freeze the deadline model and the late M4 adjustment. Compare both against as-of predictions on fresh quiet and congested weeks, including changes in projected finish time.",
   "studies": [
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Can we predict the probability of finishing by a deadline?",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward",
+      "n": 10799,
+      "finding": "Absolute deadlines cut mean absolute error by 23 minutes. Applying the M4 clearance floor only from +60 min passed both targets at all four checkpoints. This timing was selected after inspecting these results. Smoothing cut finish changes over 30 minutes from 36.4% to 29.8%.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.5789424946754329,
+          "cov90": 0.8510047226595056,
+          "mae": 118.87416602051991,
+          "pin90": 44.24549046066576
+        },
+        {
+          "name": "M4 dispatch rule",
+          "w2x": 0.6456153347532179,
+          "cov90": 0.8863783683674414,
+          "mae": 105.87856513534125,
+          "pin90": 40.92873409464709
+        },
+        {
+          "name": "Deadlines relative to B2q*",
+          "w2x": 0.6469117510880638,
+          "cov90": 0.9315677377534957,
+          "mae": 107.16380824369483,
+          "pin90": 32.54203453817503
+        },
+        {
+          "name": "Absolute deadlines",
+          "w2x": 0.6961755718122048,
+          "cov90": 0.9067506250578757,
+          "mae": 95.79495434064762,
+          "pin90": 31.73556810136281
+        },
+        {
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.6961755718122048,
+          "cov90": 0.9171219557366422,
+          "mae": 95.79495434064762,
+          "pin90": 31.24801198124342
+        },
+        {
+          "name": "Late adjustment + smoothing",
+          "w2x": 0.6925641263079915,
+          "cov90": 0.9171219557366422,
+          "mae": 96.21321042216006,
+          "pin90": 31.24814334292991
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 4694,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.6915210907541542,
+          "cov90": 0.9290583723902854,
+          "mae": 66.90990140075344,
+          "pin90": 24.06850751037115
+        },
+        {
+          "minutes": 30,
+          "n": 3081,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.6994482310938007,
+          "cov90": 0.9117169750081142,
+          "mae": 89.90930606275626,
+          "pin90": 31.166646856262833
+        },
+        {
+          "minutes": 60,
+          "n": 1941,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.6980937660999484,
+          "cov90": 0.9119010819165378,
+          "mae": 128.12317952996594,
+          "pin90": 38.648357656038
+        },
+        {
+          "minutes": 120,
+          "n": 1083,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.703601108033241,
+          "cov90": 0.8901200369344414,
+          "mae": 179.79406399122905,
+          "pin90": 49.334077522853185
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Does the deadline model transfer to earlier workloads?",
+      "sample": "Oct 11–Nov 20, 2026 · 36 days · reconstructed baseline",
+      "n": 42653,
+      "finding": "The earlier baseline predates blocked-task detection. Accuracy at +120 barely cleared 60% and slipped to 59.6% with smoothing. The M4 adjustment added little here.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.6034042154127494,
+          "cov90": 0.8680514852413663,
+          "mae": 130.984835296249,
+          "pin90": 52.5520384224484
+        },
+        {
+          "name": "M4 dispatch rule",
+          "w2x": 0.6365320141607859,
+          "cov90": 0.8711227815159543,
+          "mae": 117.31342102610064,
+          "pin90": 51.93623401561294
+        },
+        {
+          "name": "Deadlines relative to B2q*",
+          "w2x": 0.6623684148828922,
+          "cov90": 0.8945443462359037,
+          "mae": 102.4200247071329,
+          "pin90": 46.61647049415871
+        },
+        {
+          "name": "Absolute deadlines",
+          "w2x": 0.6735985745434084,
+          "cov90": 0.9079080017818207,
+          "mae": 101.8964089192726,
+          "pin90": 42.18530552918907
+        },
+        {
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.6735985745434084,
+          "cov90": 0.9087051321126298,
+          "mae": 101.8964089192726,
+          "pin90": 42.26270915415544
+        },
+        {
+          "name": "Late adjustment + smoothing",
+          "w2x": 0.6715354136871967,
+          "cov90": 0.9087051321126298,
+          "mae": 101.8855699918922,
+          "pin90": 42.263303518718956
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 16880,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.7050947867298578,
+          "cov90": 0.9170616113744076,
+          "mae": 77.1641882932079,
+          "pin90": 33.132425143085804
+        },
+        {
+          "minutes": 30,
+          "n": 12770,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.6805794831636648,
+          "cov90": 0.9153484729835553,
+          "mae": 93.20167683025768,
+          "pin90": 38.64730925121887
+        },
+        {
+          "minutes": 60,
+          "n": 8407,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.6399429047222552,
+          "cov90": 0.8992506244796004,
+          "mae": 123.94346593317694,
+          "pin90": 51.2714368168207
+        },
+        {
+          "minutes": 120,
+          "n": 4596,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.6000870322019147,
+          "cov90": 0.8768494342906875,
+          "mae": 176.56177111004703,
+          "pin90": 69.36268248038009
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "How does the deadline model behave on quiet days?",
+      "sample": "Dec 6–7, 2026 · partial second day · reused sample",
+      "n": 913,
+      "finding": "Median error improved, but 97.8% coverage exceeds the 85–93% target. Only 37 checkpoints remained at +120 minutes. Collect a fresh quiet week before tuning.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.6725082146768894,
+          "cov90": 0.9594742606790799,
+          "mae": 69.24127831735026,
+          "pin90": 26.5655574349107
+        },
+        {
+          "name": "M4 dispatch rule",
+          "w2x": 0.7152245345016429,
+          "cov90": 0.9605695509309967,
+          "mae": 40.86187875181425,
+          "pin90": 26.526751703575936
+        },
+        {
+          "name": "Deadlines relative to B2q*",
+          "w2x": 0.7185104052573932,
+          "cov90": 0.9737130339539978,
+          "mae": 39.4889184490747,
+          "pin90": 23.292708409575095
+        },
+        {
+          "name": "Absolute deadlines",
+          "w2x": 0.787513691128149,
+          "cov90": 0.9780941949616648,
+          "mae": 31.452225146060822,
+          "pin90": 19.403436762711358
+        },
+        {
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.787513691128149,
+          "cov90": 0.9780941949616648,
+          "mae": 31.452225146060822,
+          "pin90": 19.403436762711358
+        },
+        {
+          "name": "Late adjustment + smoothing",
+          "w2x": 0.8072289156626506,
+          "cov90": 0.9780941949616648,
+          "mae": 30.04052259435618,
+          "pin90": 19.403436762711358
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 400,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.8225,
+          "cov90": 0.975,
+          "mae": 24.272987281900576,
+          "pin90": 15.286302891595197
+        },
+        {
+          "minutes": 30,
+          "n": 289,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.8200692041522492,
+          "cov90": 0.9826989619377162,
+          "mae": 27.390467920554013,
+          "pin90": 17.70378358580025
+        },
+        {
+          "minutes": 60,
+          "n": 187,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.6737967914438503,
+          "cov90": 0.983957219251337,
+          "mae": 38.85646941241673,
+          "pin90": 22.957273311352218
+        },
+        {
+          "minutes": 120,
+          "n": 37,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.7297297297297297,
+          "cov90": 0.9459459459459459,
+          "mae": 103.3697739576017,
+          "pin90": 59.22737951887174
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Can past errors tighten quiet-day upper bounds?",
+      "sample": "Dec 6–7, 2026 · same quiet sample",
+      "n": 913,
+      "finding": "Using mature outcomes from the previous 21 days reduced P90 loss by 2.1 minutes. Coverage still exceeded 93% at three checkpoints. Earlier workloads saw a small increase in loss.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.6725082146768894,
+          "cov90": 0.9594742606790799,
+          "mae": 69.24127831735026,
+          "pin90": 26.5655574349107
+        },
+        {
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.787513691128149,
+          "cov90": 0.9780941949616648,
+          "mae": 31.452225146060822,
+          "pin90": 19.403436762711358
+        },
+        {
+          "name": "Recalibrate by checkpoint",
+          "w2x": 0.787513691128149,
+          "cov90": 0.9693318729463308,
+          "mae": 31.452225146060822,
+          "pin90": 18.774742505758542
+        },
+        {
+          "name": "Recalibrate by load and checkpoint",
+          "w2x": 0.787513691128149,
+          "cov90": 0.9386637458926615,
+          "mae": 31.452225146060822,
+          "pin90": 17.74049559415835
+        },
+        {
+          "name": "Narrow only at low load or without M4",
+          "w2x": 0.787513691128149,
+          "cov90": 0.9386637458926615,
+          "mae": 31.452225146060822,
+          "pin90": 17.29195553521407
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 400,
+          "name": "Narrow only at low load or without M4",
+          "w2x": 0.8225,
+          "cov90": 0.92,
+          "mae": 24.272987281900576,
+          "pin90": 12.843682352286283
+        },
+        {
+          "minutes": 30,
+          "n": 289,
+          "name": "Narrow only at low load or without M4",
+          "w2x": 0.8200692041522492,
+          "cov90": 0.9446366782006921,
+          "mae": 27.390467920554013,
+          "pin90": 15.317000059658408
+        },
+        {
+          "minutes": 60,
+          "n": 187,
+          "name": "Narrow only at low load or without M4",
+          "w2x": 0.6737967914438503,
+          "cov90": 0.9679144385026738,
+          "mae": 38.85646941241673,
+          "pin90": 21.440754948575684
+        },
+        {
+          "minutes": 120,
+          "n": 37,
+          "name": "Narrow only at low load or without M4",
+          "w2x": 0.7297297297297297,
+          "cov90": 0.9459459459459459,
+          "mae": 103.3697739576017,
+          "pin90": 59.83914243543241
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Does the M4 adjustment help under backlog?",
+      "sample": "Nov 27–Dec 5, 2026 · subset with at least 2,235 other pending M4 runs",
+      "n": 3992,
+      "finding": "At +120 minutes the M4 adjustment lifted coverage from 78.0% to 88.1%. This subset overlaps development. The adjustment requires pending M4 work and at least ten very-low-priority pending tasks per positive claimed task.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.6229959919839679,
+          "cov90": 0.7650300601202404,
+          "mae": 159.03710277597983,
+          "pin90": 53.97148854989276
+        },
+        {
+          "name": "M4 dispatch rule",
+          "w2x": 0.6613226452905812,
+          "cov90": 0.8547094188376754,
+          "mae": 154.82021557178885,
+          "pin90": 45.50441266597713
+        },
+        {
+          "name": "Deadlines relative to B2q*",
+          "w2x": 0.6422845691382766,
+          "cov90": 0.9311122244488977,
+          "mae": 166.9692190526624,
+          "pin90": 34.41285936317288
+        },
+        {
+          "name": "Absolute deadlines",
+          "w2x": 0.7292084168336673,
+          "cov90": 0.8587174348697395,
+          "mae": 142.31525187912683,
+          "pin90": 34.5904012233781
+        },
+        {
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.7292084168336673,
+          "cov90": 0.8867735470941884,
+          "mae": 142.31525187912683,
+          "pin90": 33.23575856366021
+        },
+        {
+          "name": "Late adjustment + smoothing",
+          "w2x": 0.7274549098196392,
+          "cov90": 0.8867735470941884,
+          "mae": 143.56959266355008,
+          "pin90": 33.23575856366021
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 1721,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.7019174898314933,
+          "cov90": 0.8988959907030796,
+          "mae": 93.53075266140407,
+          "pin90": 24.244160402614614
+        },
+        {
+          "minutes": 30,
+          "n": 1068,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.7162921348314607,
+          "cov90": 0.8661048689138576,
+          "mae": 136.6212451970591,
+          "pin90": 32.77432669553871
+        },
+        {
+          "minutes": 60,
+          "n": 699,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.748211731044349,
+          "cov90": 0.8927038626609443,
+          "mae": 201.42756293185073,
+          "pin90": 43.619589262308864
+        },
+        {
+          "minutes": 120,
+          "n": 504,
+          "name": "Absolute + late M4 adjustment",
+          "w2x": 0.8234126984126984,
+          "cov90": 0.8809523809523809,
+          "mae": 238.98155518129983,
+          "pin90": 50.51562366675114
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Do the gains survive a timestamp audit?",
+      "sample": "Nov 27–Dec 5, 2026 · screened subset",
+      "n": 10266,
+      "finding": "Excluded 533 scoring checkpoints with possible visibility issues. Removing flagged training examples as well preserved the gain. This check cannot rule out every source of look-ahead.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.579680498733684,
+          "cov90": 0.857003701539061,
+          "mae": 113.99840589796885,
+          "pin90": 42.35837287519688
+        },
+        {
+          "name": "Absolute deadlines",
+          "w2x": 0.6969608416130918,
+          "cov90": 0.9102863822326125,
+          "mae": 90.92398687081153,
+          "pin90": 30.640746631969055
+        },
+        {
+          "name": "Absolute deadlines retrained",
+          "w2x": 0.6991038379115527,
+          "cov90": 0.9022014416520553,
+          "mae": 89.10014340304316,
+          "pin90": 31.81193749098336
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 4423,
+          "name": "Absolute deadlines retrained",
+          "w2x": 0.6977164820257744,
+          "cov90": 0.9312683698846936,
+          "mae": 60.015163812936706,
+          "pin90": 23.230648871873846
+        },
+        {
+          "minutes": 30,
+          "n": 2892,
+          "name": "Absolute deadlines retrained",
+          "w2x": 0.6984785615491009,
+          "cov90": 0.9132088520055325,
+          "mae": 81.36434594517313,
+          "pin90": 30.921732641656956
+        },
+        {
+          "minutes": 60,
+          "n": 1885,
+          "name": "Absolute deadlines retrained",
+          "w2x": 0.7055702917771883,
+          "cov90": 0.8710875331564987,
+          "mae": 122.03840772037385,
+          "pin90": 40.747244091117636
+        },
+        {
+          "minutes": 120,
+          "n": 1066,
+          "name": "Absolute deadlines retrained",
+          "w2x": 0.6951219512195121,
+          "cov90": 0.8067542213883677,
+          "mae": 172.52055872858998,
+          "pin90": 54.031880310233106
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Can M4 dispatch rates improve the upper bound?",
+      "sample": "Nov 27–Dec 5, 2026 · daily walk-forward",
+      "n": 10799,
+      "finding": "The claimed task gate passed both targets at all four checkpoints. For groups with pending M4 work, raise the upper bound only when the very-low-priority backlog reaches 10 times the positive claimed task count. Use the last two hours of very-low-priority starts to estimate clearance. Coverage still fell below 85% on Dec 2 and 3.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.578942,
+          "cov90": 0.851005,
+          "mae": 118.874166,
+          "pin90": 44.24549
+        },
+        {
+          "name": "Previous routing",
+          "w2x": 0.645615,
+          "cov90": 0.839615,
+          "mae": 105.878565,
+          "pin90": 44.975922
+        },
+        {
+          "name": "Route only the median",
+          "w2x": 0.645615,
+          "cov90": 0.852301,
+          "mae": 105.878565,
+          "pin90": 44.224507
+        },
+        {
+          "name": "30 min dispatch rate",
+          "w2x": 0.645615,
+          "cov90": 0.894898,
+          "mae": 105.878565,
+          "pin90": 44.40782
+        },
+        {
+          "name": "2 h dispatch rate",
+          "w2x": 0.645615,
+          "cov90": 0.890916,
+          "mae": 105.878565,
+          "pin90": 42.384539
+        },
+        {
+          "name": "2 h rate + external backlog gate",
+          "w2x": 0.645615,
+          "cov90": 0.884897,
+          "mae": 105.878565,
+          "pin90": 41.104819
+        },
+        {
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.645615,
+          "cov90": 0.886378,
+          "mae": 105.878565,
+          "pin90": 40.928734
+        },
+        {
+          "name": "Queue position + claimed task gate",
+          "w2x": 0.645615,
+          "cov90": 0.882489,
+          "mae": 105.878565,
+          "pin90": 43.30851
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 4694,
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.657009,
+          "cov90": 0.899446,
+          "mae": 75.824553,
+          "pin90": 31.14262
+        },
+        {
+          "minutes": 30,
+          "n": 3081,
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.644596,
+          "cov90": 0.883155,
+          "mae": 101.341309,
+          "pin90": 40.828202
+        },
+        {
+          "minutes": 60,
+          "n": 1941,
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.616692,
+          "cov90": 0.870685,
+          "mae": 140.674928,
+          "pin90": 53.482844
+        },
+        {
+          "minutes": 120,
+          "n": 1083,
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.65097,
+          "cov90": 0.867036,
+          "mae": 186.684731,
+          "pin90": 61.130242
+        }
+      ]
+    },
+    {
+      "date": "2026-12-17",
+      "kind": "Follow-up",
+      "title": "How does the claimed task gate behave on quiet days?",
+      "sample": "Dec 6–7, 2026 through 13:00 UTC · 400 groups · reused sample",
+      "n": 913,
+      "finding": "The gate left the median-only results unchanged. The upper bound was too conservative and only 56.1% of medians were within 2× at +60 minutes. Just 37 groups reached +120 minutes.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.672508,
+          "cov90": 0.959474,
+          "mae": 69.241278,
+          "pin90": 26.565557
+        },
+        {
+          "name": "Previous routing",
+          "w2x": 0.715225,
+          "cov90": 0.953998,
+          "mae": 40.861879,
+          "pin90": 22.209563
+        },
+        {
+          "name": "Route only the median",
+          "w2x": 0.715225,
+          "cov90": 0.96057,
+          "mae": 40.861879,
+          "pin90": 26.526752
+        },
+        {
+          "name": "30 min dispatch rate",
+          "w2x": 0.715225,
+          "cov90": 0.96057,
+          "mae": 40.861879,
+          "pin90": 26.760785
+        },
+        {
+          "name": "2 h dispatch rate",
+          "w2x": 0.715225,
+          "cov90": 0.96057,
+          "mae": 40.861879,
+          "pin90": 26.694496
+        },
+        {
+          "name": "2 h rate + external backlog gate",
+          "w2x": 0.715225,
+          "cov90": 0.96057,
+          "mae": 40.861879,
+          "pin90": 26.526752
+        },
+        {
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.715225,
+          "cov90": 0.96057,
+          "mae": 40.861879,
+          "pin90": 26.526752
+        },
+        {
+          "name": "Queue position + claimed task gate",
+          "w2x": 0.715225,
+          "cov90": 0.96057,
+          "mae": 40.861879,
+          "pin90": 26.526752
+        }
+      ],
+      "checkpoints": [
+        {
+          "minutes": 15,
+          "n": 400,
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.76,
+          "cov90": 0.95,
+          "mae": 31.106233,
+          "pin90": 19.302118
+        },
+        {
+          "minutes": 30,
+          "n": 289,
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.754325,
+          "cov90": 0.958478,
+          "mae": 35.595547,
+          "pin90": 24.123763
+        },
+        {
+          "minutes": 60,
+          "n": 187,
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.561497,
+          "cov90": 0.989305,
+          "mae": 52.690987,
+          "pin90": 33.709714
+        },
+        {
+          "minutes": 120,
+          "n": 37,
+          "name": "2 h rate + claimed task gate",
+          "w2x": 0.702703,
+          "cov90": 0.945946,
+          "mae": 127.677684,
+          "pin90": 87.097105
+        }
+      ]
+    },
     {
       "date": "2026-12-17",
       "kind": "Exploratory",
