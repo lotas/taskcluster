@@ -175,6 +175,78 @@ def _valid(p50, p90) -> np.ndarray:
     return np.isfinite(p50) & np.isfinite(p90) & (p50 > 0)
 
 
+# ------------------------------------------------- queue wait widening ---
+# 2026-12-15 (todo item 6 c2): +60/+120 B2q* misses are mostly pending tasks on one backlogged
+# queue (osx-1500-m4) whose served wait p90 is too short. Per queue and tau, a rolling
+# conformal ratio: scores = actual wait / served wait p90 for runs that STARTED in
+# [tau - W, tau], plus runs still pending at tau already past their p90 (censored misses,
+# score = elapsed / p90, a lower bound). k = q90 of the scores, clipped to [1, QW_K_MAX];
+# k = 1 with fewer than QW_N_MIN scores. Only pending tasks' wait p90 is widened.
+QW_N_MIN = 20
+QW_K_MAX = 20.0
+QW_BUCKET_S = 600.0  # tau is floored to the live predict tick (10 min)
+
+
+class QueueWaitWiden:
+    def __init__(self, runs: pd.DataFrame, window_s: float, q: float = 0.9,
+                 n_min: int = QW_N_MIN, k_max: float = QW_K_MAX):
+        """runs: run rows (any task, grouped or not) with task_queue_id, pending, started,
+        resolved, wait_p90_s (capped as served)."""
+        self.window_s, self.q, self.n_min, self.k_max = window_s, q, n_min, k_max
+        r = runs[runs["pending"].notna() & (runs["wait_p90_s"] > 0) & runs["task_queue_id"].notna()]
+        self.per = {}
+        for qid, x in r.groupby(r["task_queue_id"].astype(str), sort=False):
+            st = x["started"].to_numpy(float)
+            pe = x["pending"].to_numpy(float)
+            p90 = x["wait_p90_s"].to_numpy(float)
+            done = np.isfinite(st)
+            o = np.argsort(st[done])
+            S = st[done][o]
+            ratio = ((st[done] - pe[done]) / p90[done])[o]
+            o2 = np.argsort(pe)
+            res = x["resolved"].to_numpy(float)
+            self.per[qid] = (S, ratio, pe[o2], np.where(done, st, np.inf)[o2],
+                             np.where(np.isfinite(res), res, np.inf)[o2], p90[o2])
+        self._memo = {}
+
+    def k_at(self, qid: str, tau: float) -> float:
+        key = (qid, tau)
+        if key in self._memo:
+            return self._memo[key]
+        k = 1.0
+        if qid in self.per:
+            S, ratio, P, ST, RES, P90 = self.per[qid]
+            comp = ratio[np.searchsorted(S, tau - self.window_s):np.searchsorted(S, tau, "right")]
+            a, b = np.searchsorted(P, tau - DEADLINE_APPROX_S), np.searchsorted(P, tau, "right")
+            el = tau - P[a:b]
+            miss = (ST[a:b] > tau) & (RES[a:b] > tau) & (el > P90[a:b])
+            sc = np.concatenate([comp, el[miss] / P90[a:b][miss]])
+            if len(sc) >= self.n_min:
+                k = float(np.clip(np.quantile(sc, self.q), 1.0, self.k_max))
+        self._memo[key] = k
+        return k
+
+    def factors(self, queues, taus) -> np.ndarray:
+        tb = np.floor(np.asarray(taus, float) / QW_BUCKET_S) * QW_BUCKET_S
+        qs = pd.Series(queues).astype(str).to_numpy()
+        return np.array([self.k_at(q_, t_) for q_, t_ in zip(qs, tb)], dtype=float)
+
+    def apply(self, states: pd.DataFrame) -> pd.DataFrame:
+        """Copy of task_states output with pending tasks' wait_p90_s widened (then re-capped
+        at created + DEADLINE_APPROX_S - pending when created is known)."""
+        s = states.copy()
+        pen = (s["state"] == "pending").to_numpy() & s["task_queue_id"].notna().to_numpy()
+        if not pen.any():
+            return s
+        k = self.factors(s.loc[pen, "task_queue_id"], s.loc[pen, "tau"])
+        w = s.loc[pen, "wait_p90_s"].to_numpy(float) * k
+        if "created" in s:
+            cap = (s.loc[pen, "created"] + DEADLINE_APPROX_S - s.loc[pen, "pending"]).clip(lower=1.0).to_numpy(float)
+            w = np.where(np.isfinite(cap), np.fmin(w, cap), w)
+        s.loc[pen, "wait_p90_s"] = np.fmax(w, s.loc[pen, "wait_p90_s"].to_numpy(float))
+        return s
+
+
 # ---------------------------------------------------------------- predict ---
 
 def task_states(runs_k: pd.DataFrame, tau_by_gid: pd.Series, blocked_aware: bool = False) -> pd.DataFrame:
@@ -194,7 +266,8 @@ def task_states(runs_k: pd.DataFrame, tau_by_gid: pd.Series, blocked_aware: bool
     resolved = (per["n_runs"] > 0) & (per["n_unres"] == 0) & (per["last_resolved"] <= per["tau"])
     live_ids = per.index[~resolved]
     r = r[r["task_id"].isin(live_ids)]
-    base = r.drop_duplicates("task_id")[["task_id", "gid", "repo_family", "normalized_name", "task_queue_id", "tau"]]
+    keep = ["task_id", "gid", "repo_family", "normalized_name", "task_queue_id", "tau"] + (["created"] if "created" in r else [])
+    base = r.drop_duplicates("task_id")[keep]
     cur = r[r["pending"] <= r["tau"]].sort_values("run_id").drop_duplicates("task_id", keep="last")
     cur = cur[["task_id", "run_id", "pending", "started", "resolved",
                "wait_p50_s", "wait_p90_s", "run_p50_s", "run_p90_s"]]
@@ -276,13 +349,17 @@ def task_quantiles(states: pd.DataFrame, b1, stream: pd.DataFrame, unsched: str)
 
 
 def predict_b2q(b1, runs_k: pd.DataFrame, groups: pd.DataFrame, stream: pd.DataFrame,
-                c_s: float, unsched: str = "queue", blocked_aware: bool = False) -> pd.DataFrame:
+                c_s: float, unsched: str = "queue", blocked_aware: bool = False,
+                widen: "QueueWaitWiden | None" = None) -> pd.DataFrame:
     """Raw B2q spans from t0 (p50/p90) by gid, for groups with >= 1 task unresolved
-    (and, if blocked_aware, not blocked) at tau = t_pred + c_s. runs_k needs gid (index of groups)."""
+    (and, if blocked_aware, not blocked) at tau = t_pred + c_s. runs_k needs gid (index of groups).
+    widen: pending tasks' wait p90 is multiplied by the queue's rolling conformal factor at tau."""
     tau = groups["t_pred"] + c_s
     st = task_states(runs_k, tau, blocked_aware)
     if st.empty:
         return pd.DataFrame(columns=["p50", "p90"], dtype=float)
+    if widen is not None:
+        st = widen.apply(st)
     st["t0"] = st["gid"].map(groups["t0"]).to_numpy()
     tq = task_quantiles(st, b1, stream, unsched).dropna(subset=["p50"])
     agg = tq.groupby("gid")[["p50", "p90"]].max()
@@ -290,11 +367,12 @@ def predict_b2q(b1, runs_k: pd.DataFrame, groups: pd.DataFrame, stream: pd.DataF
     return pd.DataFrame({"p50": agg["p50"] - t0, "p90": agg["p90"] - t0}, index=agg.index)
 
 
-def b2q_live(b1, runs_k, groups, stream, c_s, unsched, blocked_aware: bool = False):
+def b2q_live(b1, runs_k, groups, stream, c_s, unsched, blocked_aware: bool = False, widen=None):
     tau = groups["t_pred"] + c_s
     e = tau - groups["t0"]
     live = groups.index[(groups["end"] > tau).to_numpy()]
-    pred = predict_b2q(b1, runs_k[runs_k["gid"].isin(live)], groups.loc[live], stream, c_s, unsched, blocked_aware)
+    pred = predict_b2q(b1, runs_k[runs_k["gid"].isin(live)], groups.loc[live], stream, c_s, unsched,
+                       blocked_aware, widen)
     return pred.reindex(live).dropna(), e
 
 
@@ -342,11 +420,13 @@ def predict_b2q_star(b1, factors_c: pd.DataFrame, groups: pd.DataFrame, runs_k: 
 def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
              families: tuple[str, ...] | None = None, wait_cap: bool = True,
              blocked_aware: bool = False, modes: tuple[str, ...] = UNSCHED_MODES,
-             variants: bool = False) -> pd.DataFrame:
+             variants: bool = False, widen_windows_h: tuple[float, ...] = ()) -> pd.DataFrame:
     """blocked_aware: B2* and B2q* both treat blocked tasks as not running, as live since 2026-12-09
     (needs blocked_from in both caches: task extracts from 2026-12-04, run extracts from 2026-12-09).
     variants (2026-12-10, under-coverage work): also B2q*f1 (f90 floored at 1), B2q*c7 (factors on the
-    last 7 training days instead of CAL_DAYS) and B2q*c7f1."""
+    last 7 training days instead of CAL_DAYS) and B2q*c7f1.
+    widen_windows_h (2026-12-15, item 6 c2): per window W, B2q*f1w<W> / B2q*w<W> = pending tasks' wait p90
+    widened by QueueWaitWiden(W), factors refitted on widened calibration spans (with / without the f90 floor)."""
     t = time.time()
     tasks = g.load_tasks(data_dir)
     gid_codes = {k: i for i, k in enumerate(tasks["task_group_id"].cat.categories)}
@@ -365,6 +445,12 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
         print(f"[b2q] blocked-aware: {nb:,} run rows with blocked_from in the test window", flush=True)
     if wait_cap:
         runs = cap_waits(runs)
+    widens = {}
+    if widen_windows_h:
+        tw = time.time()
+        qr = runs[["task_queue_id", "pending", "started", "resolved", "wait_p90_s"]]
+        widens = {h: QueueWaitWiden(qr, h * 3600.0) for h in widen_windows_h}
+        print(f"[b2q] queue wait widening, windows {widen_windows_h} h ({time.time() - tw:.0f}s)", flush=True)
     runs["gid"] = runs["task_group_id"].astype(str).map(gid_codes).astype("Int64")
     stream = runs.loc[runs["predicted_at"].notna(),
                       ["predicted_at", "task_queue_id", "normalized_name",
@@ -419,6 +505,14 @@ def evaluate(data_dir: Path, test_days, excluded, label: str = "ran",
                     ests[f"B2q*c7-{mode}"] = calibrated(raw, test, e, fq7).reindex(live)
                     ests[f"B2q*c7f1-{mode}"] = calibrated(raw, test, e,
                                                           fq7.assign(f90=fq7["f90"].clip(lower=1.0))).reindex(live)
+                for h, wd in widens.items():
+                    # factors refitted on widened calibration spans, f90 floored at 1 (as live)
+                    cpw, cew = b2q_live(b1, crun, cal, stream, c_s, mode, blocked_aware, wd)
+                    fqw = inf.remaining_factors(cpw, cal, cew)
+                    raww, _ = b2q_live(b1, trun, test, stream, c_s, mode, blocked_aware, wd)
+                    ests[f"B2q*f1w{h:g}-{mode}"] = calibrated(
+                        raww, test, e, fqw.assign(f90=fqw["f90"].clip(lower=F90_FLOOR))).reindex(live)
+                    ests[f"B2q*w{h:g}-{mode}"] = calibrated(raww, test, e, fqw).reindex(live)
             base = pd.DataFrame({"day": d, "gid": live, "c_min": c,
                                  "repo_family": test.loc[live, "repo_family"].astype(str).to_numpy(),
                                  "n_known": test.loc[live, "n_known"].to_numpy(),
@@ -468,6 +562,7 @@ def main(argv=None) -> None:
     v.add_argument("--blocked-aware", action="store_true",
                    help="blocked tasks are not running (as live since 2026-12-09); needs blocked_from in both caches")
     v.add_argument("--variants", action="store_true", help="also score B2q*f1 / B2q*c7 / B2q*c7f1")
+    v.add_argument("--widen-windows", default="", help="comma list of hours, e.g. 2,6: QueueWaitWiden variants")
     v.add_argument("--modes", default=",".join(UNSCHED_MODES), help=f"B2q unscheduled modes, from {UNSCHED_MODES}")
     a = ap.parse_args(argv)
     data_dir = a.data_dir.expanduser()
@@ -481,7 +576,8 @@ def main(argv=None) -> None:
     modes = tuple(m for m in a.modes.split(",") if m)
     if not set(modes) <= set(UNSCHED_MODES):
         raise SystemExit(f"--modes: unknown mode in {modes}")
-    P = evaluate(data_dir, days, set(g.DEFAULT_EXCLUDED), a.label, fams, not a.no_wait_cap, a.blocked_aware, modes, a.variants)
+    P = evaluate(data_dir, days, set(g.DEFAULT_EXCLUDED), a.label, fams, not a.no_wait_cap, a.blocked_aware, modes, a.variants,
+                 tuple(float(x) for x in a.widen_windows.split(",") if x))
     P.to_parquet(out_dir / "b2q_predictions.parquet", index=False)
     write_report(out_dir / "report-b2q.md", P, days)
     print(f"[b2q] wrote {out_dir / 'report-b2q.md'}")

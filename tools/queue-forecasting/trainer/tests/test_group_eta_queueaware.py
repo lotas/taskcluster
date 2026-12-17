@@ -155,3 +155,48 @@ def test_task_states_blocked_aware_drops_only_unscheduled_blocked_tasks():
     assert set(st["task_id"]) == {"b", "c", "d", "e"}
     # flag off ignores the column
     assert len(q.task_states(runs, pd.Series({1: 1000.0}))) == 4
+
+
+def _qruns(n_done, wait, n_pend=0, pend_elapsed=0.0, tau=100_000.0, p90=100.0, qid="q/a"):
+    """n_done runs started just before tau with actual wait `wait`; n_pend runs pending at tau
+    for pend_elapsed seconds (not started)."""
+    st = np.full(n_done, tau - 60.0)
+    rows = {"task_queue_id": [qid] * (n_done + n_pend),
+            "pending": np.r_[st - wait, np.full(n_pend, tau - pend_elapsed)],
+            "started": np.r_[st, np.full(n_pend, np.nan)],
+            "resolved": np.r_[st + 10.0, np.full(n_pend, np.nan)],
+            "wait_p90_s": np.full(n_done + n_pend, p90)}
+    return pd.DataFrame(rows)
+
+
+def test_queue_wait_widen_factor_from_started_and_censored_runs():
+    tau = 100_000.0
+    # calibrated queue: actual waits below p90 -> k = 1 (never shrinks)
+    w = q.QueueWaitWiden(_qruns(30, 50.0), 3600.0)
+    assert w.k_at("q/a", tau) == 1.0
+    # waits 3x p90 -> k = 3
+    w = q.QueueWaitWiden(_qruns(30, 300.0), 3600.0)
+    assert w.k_at("q/a", tau) == pytest.approx(3.0)
+    # too few scores -> 1; censored misses count toward n and the quantile
+    w = q.QueueWaitWiden(_qruns(10, 300.0), 3600.0)
+    assert w.k_at("q/a", tau) == 1.0
+    w = q.QueueWaitWiden(_qruns(10, 300.0, n_pend=20, pend_elapsed=500.0), 3600.0)
+    assert w.k_at("q/a", tau) == pytest.approx(5.0)
+    # pending runs still under their p90 are not scores; started runs outside the window are ignored
+    w = q.QueueWaitWiden(_qruns(10, 300.0, n_pend=20, pend_elapsed=50.0), 3600.0)
+    assert w.k_at("q/a", tau) == 1.0
+    w = q.QueueWaitWiden(_qruns(30, 300.0, tau=tau - 7200.0), 3600.0)
+    assert w.k_at("q/a", tau) == 1.0
+    assert w.k_at("unknown/queue", tau) == 1.0
+
+
+def test_queue_wait_widen_apply_only_pending_and_capped():
+    tau = 100_200.0  # floors to the 100_200 bucket (600 s buckets): 100_200 = 167 * 600
+    w = q.QueueWaitWiden(_qruns(30, 300.0, tau=tau), 3600.0)
+    st = pd.DataFrame({"state": ["pending", "running", "pending"], "task_queue_id": ["q/a", "q/a", "q/a"],
+                       "tau": [tau] * 3, "pending": [tau - 10.0, tau - 500.0, tau - 10.0],
+                       "created": [tau - 20.0, tau - 600.0, tau - q.DEADLINE_APPROX_S + 150.0],
+                       "wait_p90_s": [100.0, 100.0, 100.0]})
+    out = w.apply(st)
+    assert out["wait_p90_s"].tolist() == pytest.approx([300.0, 100.0, 160.0])  # x3; running kept; cap
+    assert st["wait_p90_s"].tolist() == [100.0, 100.0, 100.0]  # input untouched
