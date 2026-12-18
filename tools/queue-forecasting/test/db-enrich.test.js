@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { enrichTask } from '../src/db.js';
+import { backfillCandidates, enrichTask } from '../src/db.js';
 
 test('enrichTask includes repo_family columns and maps params to $12..$15', async () => {
   let captured;
@@ -71,4 +71,21 @@ test('enrichTask leaves dependency fields NULL when deps were not fetched', asyn
   await enrichTask(pool, 'T6', { metadata_name: 'x' });
   assert.equal(pool.calls[0].params[17], null);
   assert.equal(pool.calls[0].params[18], null);
+});
+
+test('backfill skips stale runs, keeps unknown dates and caps API batches', async () => {
+  const stale = new Set(['old']);
+  const pool = { async query(sql, params) {
+    assert.deepEqual(params, [1000, ['failed', 'old']]);
+    return { rows: [
+      { task_id: 'aged', stale: true },
+      { task_id: 'unknown', stale: null },
+      ...Array.from({ length: 250 }, (_, i) => ({ task_id: String(i), stale: false })),
+    ] };
+  } };
+  const ids = await backfillCandidates(pool, ['failed'], stale);
+  assert.equal(ids.length, 200);
+  assert.equal(ids[0], 'unknown');
+  assert.equal(ids[199], '198');
+  assert.deepEqual([...stale], ['old', 'aged']);
 });

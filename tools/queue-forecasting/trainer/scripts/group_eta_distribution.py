@@ -60,11 +60,11 @@ def train_classifier(x, offsets, y, train, names="auto"):
     return model
 
 
-def predict(rows, valid, out_dir, *, absolute=False):
+def predict(rows, valid, out_dir, *, absolute=False, extra_features=()):
     anchor = (rows.p50 - rows.e).clip(lower=MIN_REMAINING_S)
     p90 = (rows.p90 - rows.e).clip(lower=MIN_REMAINING_S)
     features = dict(feature_groups(rows))["together"]
-    data = rows.assign(log_r50=np.log(anchor), log_r90=np.log(p90))[FEATURES + features]
+    data = rows.assign(log_r50=np.log(anchor), log_r90=np.log(p90))[FEATURES + features + list(extra_features)]
     x = data.to_numpy(dtype=np.float32, na_value=np.nan)
     grid_offsets = np.arange(-6., 5.01, .25) if absolute else GRID
     if absolute:

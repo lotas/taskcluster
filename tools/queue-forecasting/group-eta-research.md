@@ -136,3 +136,68 @@ Join the latest quarter-hour forecast no later than each checkpoint with a 15-mi
 | Quiet | 77.77% | 77.88% | 32.2 min | 31.5 min |
 
 Reject this feature addition for now. Development P90 coverage also fell from 83.4% to 83.0%. The short-history control was far behind the earlier full-history result of 69.6% accuracy and 95.8 minutes. Preserve older congestion episodes and recheck performance before adopting a rolling fit. The experiment does not establish the effect of backlog forecasts on a full-history model. Earlier forecast inputs are missing for part of that archive.
+
+## December 17 · Initial try ETA at t_pred
+
+From trainer/ with the single-thread environment above, run
+`nice -n 19 ionice -c3 python -m scripts.group_eta_initial /tmp/initial-eta-results.parquet`.
+This uses the archived label-ran/predictions.parquet B1c forecasts. All 42,891 try groups matched the task cache on first day, known size and ran span. Score total span from first creation, including short groups that never reach an in-flight checkpoint. Do not compare these scores directly with C1.
+
+After seven training days and a two-day gap, refit daily using only groups with predictions and all known task resolutions before midnight UTC. Fit separate LightGBM quantiles of log actual span divided by the corresponding B1c estimate. Adjusted uses B1c P50 and P90, known size and elapsed time. Graph also uses task name patterns, distinct names, creation spread and count first pending by t_pred. Bound P90 below by P50. The original archived baseline and decision timing are inherited. Event timestamps cannot establish when enrichment arrived or what was visible before a later retry.
+
+Paired results across 33,623 groups on 30 creation days from Oct 17 through Nov 20, excluding Oct 29–Nov 2.
+
+| Model | Within 2× | MAE min | P90 coverage | P90 pinball min |
+|---|---:|---:|---:|---:|
+| B1c | 78.72% | 44.66 | 91.67% | 18.32 |
+| Adjusted | 81.11% | 43.28 | 90.66% | 17.18 |
+| Graph | 81.52% | 43.12 | 91.34% | 16.74 |
+
+Graph minus B1c, 95% paired creation-day bootstrap intervals over 5,000 draws, gave +1.74 to +3.91 percentage points within 2×, −2.53 to −0.58 minutes MAE and −2.88 to −0.16 minutes P90 pinball. Days in a sustained incident may still correlate. Most of the accuracy gain came from adjustment alone. Graph minus adjusted intervals include zero for all three metrics, and October pinball was slightly worse for graph (20.17 versus 20.05). Keep both offline for a later paired quiet and congested replay with fresh initial forecasts. Keep B1c serving.
+
+### Stored live B1c replay and median-only decision
+
+Read-only extraction on December 17 from the stored B1c forecasts for Nov 20–Dec 13. Of 25,377 try groups, 25,360 had matching graph counts, complete runs and a positive ran span. After warm-up, score 16,068 groups on Nov 29–Dec 13. These are retrospective corrections using recorded baseline inputs and reconstructed task metadata. The features for graph composition and first pending use the initial cutoff. Late ingestion and enrichment are still possible.
+
+| Model | Within 2× | MAE min | P90 coverage | P90 pinball min |
+|---|---:|---:|---:|---:|
+| B1c | 69.42% | 52.05 | 87.91% | 20.89 |
+| Adjusted | 72.65% | 47.45 | 87.02% | 23.82 |
+| Graph | 74.57% | 47.34 | 86.56% | 23.53 |
+| Graph median with B1c upper bound | 74.57% | 47.34 | 87.98% | 20.86 |
+
+The paired day bootstrap for graph minus B1c gave +3.35 to +7.08 percentage points within 2× and −9.60 to +0.004 minutes MAE. The learned upper bound hurt Nov 29–Dec 5 pinball (25.73 to 32.88 min) despite helping Dec 8–13 (14.02 to 10.29 min). Reject that upper bound and the adjustment-only candidate. Keep the graph median with P90 equal to the larger of B1c P90 and the new median. This raised P90 on 164 of 16,068 forecasts. On the older archive this rule gave 91.74% coverage and 18.28 minutes pinball. This choice used both periods and requires prospective validation.
+
+Run from trainer/ using the trainer environment with DATABASE_URL set, single-thread settings, a fresh output directory and database headroom. The replay saves feature batches without task IDs, splits timed-out batches and performs no database writes. Use a new model path for each fit.
+
+```bash
+nice -n 19 python -m scripts.group_eta_initial_replay "$out/initial.parquet" --start 2026-11-20 --stop 2026-12-14
+nice -n 19 python -m scripts.group_eta_initial_shadow --freeze "$out/initial.parquet" --cutoff 2026-12-17 --model "$out/initial.txt"
+```
+
+## December 17 · Per-task M4 remaining wait
+
+For each checkpoint of the frozen original try graph, take the latest visible pending attempt with valid served wait predictions on the production M4 queue. Restrict to very-low priority in the reference event cache. Estimate position as the count of same-priority pending runs up to and including this task at that timestamp, breaking ties by ID. This is a proxy for dispatch order. Use observed starts strictly before fold midnight for training and skip the two preceding creation days. Require three training days and 500 observations. Group all checkpoints by the original group creation date. The task-level metric is conditional on eventual start. The group comparison includes tasks with missing or censored starts in the predicted maxima. All metrics floor remaining times at one minute.
+
+The development archive has 77,108 pending observations including warm-up, of which 2,405 lack an observed start. The earlier archive has 148,675 with 8,891 missing starts. Repeated attempts and checkpoints share congestion episodes. Task counts alone overstate independent evidence.
+
+- The B2q reference conditions the original wait distribution on elapsed time. Direct quantile trees using age, queue counts and rank missed the scale of the Dec 2–5 incident. On Nov 29–Dec 5 their task MAE was 312.9 minutes against 195.7 for the reference. Learning time per position improved this to 215.6.
+- A simpler estimate uses the training median or P90 of remaining wait divided by queue position. Multiply by current position and cap at 24 hours less pending age. Take the geometric mean with the conditional estimate separately at each quantile. This exploratory rule gave MAE of 137.8 minutes on 49,564 task observations, 20.8 vs 49.4 on 1,316 quiet observations and 135.7 vs 250.7 on 133,266 earlier observations.
+- Using the latest predicted M4 start as a lower bound on group completion cut C1 MAE from 102.6 to 93.2 min on 9,179 development checkpoints. Earlier MAE rose from 103.2 to 108.6 on 41,402 checkpoints. It made no change on the 913 quiet checkpoints. Reject the floor.
+- A second experiment supplied C1 with four features, the two maximum pooled estimates and two maximum geometric estimates. Refit on the full original folds. Development MAE improved by 0.97 min but P90 loss rose from 31.74 to 32.40, historical MAE rose 0.33 and quiet MAE rose 0.02. Retain the frozen pilot. Keep the task-level signal for later independent validation. The short training windows for rate estimates restart separately in each archive.
+
+From trainer/ with the paths in the shadow runbook, set `work` to a new output directory. Run one command at a time under the research limits.
+
+```bash
+python -m scripts.group_eta_remaining_wait "$work/oldwait.parquet" --predictions "${history[0]}" --capacity "${history[3]}" --historical
+python -m scripts.group_eta_remaining_wait "$work/wait.parquet" --predictions "${later[0]}" --capacity "${later[4]}"
+python -m scripts.group_eta_wait_effect "$work/oldwait.parquet" "${history[0]}" "$old/absolute" "$work/oldeffect.parquet"
+python -m scripts.group_eta_wait_effect "$work/wait.parquet" "${later[0]}" "$old/absolute" "$work/effect.parquet"
+python -m scripts.group_eta_wait_features "$work/added" --saved "${saved[@]}" --history "${history[@]}" --later "${later[@]}" --tasks "$work"/{oldwait,wait}.parquet
+python -m scripts.group_eta_distribution "$work/added" --saved "${saved[@]}" --score-only
+python -m scripts.group_eta_hour /tmp/qf-hw.parquet "$old/absolute"
+```
+
+### One-hour checkpoint diagnostic
+
+At +60 each group contributes once. Resample paired hit changes across groups 5,000 times with seed 17. The intervals condition on the observed days and can miss correlations from common incidents. On Dec 6–7 the older backlog-claims candidate lost four net hits with 5–30 minutes left, gained three at 30 minutes or more and broke even below five minutes. Overall 19 gains and 20 losses among 187 groups gave −0.5 pp (95% interval −7.0 to +5.9). The evidence for a regression is weak. C1 gained 29 and lost nine, +10.7 pp (+4.3 to +17.1). On 1,941 development groups C1 gained 11.1 pp (+9.0 to +13.0). For the 89 groups under five minutes its accuracy dropped from 37.1% to 25.8%. These bins depend on outcomes and cannot serve as routing rules.

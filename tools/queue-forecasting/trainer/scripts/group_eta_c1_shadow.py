@@ -121,6 +121,19 @@ def records(model, rows, tag):
              float(r.abs_upper), float(r.m4_upper)) for i, r in pred.iterrows()]
 
 
+def matching_graphs(due, tasks):
+    """Leave changed graphs unpaired without dropping unrelated checkpoints."""
+    groups = due.drop_duplicates("task_group_id").set_index("task_group_id")
+    visible = tasks.created.between(tasks.task_group_id.map(groups.t0),
+                                    tasks.task_group_id.map(groups.t_pred))
+    known = tasks.loc[visible]
+    counts = known.groupby("task_group_id").size()
+    match = due.task_group_id.map(counts).eq(due.n_known)
+    if not match.all():
+        print(f"Skipped {sum(~match)} of {len(due)} checkpoints due to graph size changes", flush=True)
+    return due.loc[match], known.loc[known.task_group_id.isin(due.loc[match, "task_group_id"])]
+
+
 def predict(conn, path, write):
     def read(sql, params):
         cur = conn.execute(sql, params)
@@ -137,10 +150,14 @@ def predict(conn, path, write):
     tau = due.t_pred + due.c_min * 60
     params = dict(queues=M4, gids=due.task_group_id.unique().tolist(), lo=float(due.t0.min()),
                   hi=float(due.t_pred.max()), start=float(tau.min()-7200), end=float(tau.max()))
+    due, tasks = matching_graphs(due, read(TASKS, params))
+    if due.empty:
+        return 0
+    params["gids"] = due.task_group_id.unique().tolist()
     queue = read(QUEUE, params)
     if queue.empty:
         raise ValueError("No M4 queue context")
-    rows = assemble(due, read(TASKS, params), read(RUNS, params), queue, read(WORKERS, params))
+    rows = assemble(due, tasks, read(RUNS, params), queue, read(WORKERS, params))
     batch = records(lgb.Booster(model_file=str(path)), rows, tag)
     print(f"{tag} checkpoints={len(batch)} missing_worker_samples={rows.capacity_sample_missing.sum()} "
           f"m4_adjusted={sum(r[-1] > r[-2] for r in batch)}", flush=True)

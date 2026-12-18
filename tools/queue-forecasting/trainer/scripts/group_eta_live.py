@@ -236,7 +236,7 @@ def fit_b2q(data_dir: Path, b1, cal: pd.DataFrame, gid_codes: dict, cal_days, yd
     return qa.fit_b2q_factors(b1, cal, runs, BLOCKED_AWARE)
 
 
-def predict(data_dir: Path, lookback_min: int, estimators: list[str], b2: bool = False) -> None:
+def predict(data_dir: Path, lookback_min: int, estimators: list[str] | None, b2: bool = False) -> None:
     import psycopg
 
     with open(data_dir / "live_model.pkl", "rb") as f:
@@ -255,7 +255,18 @@ def predict(data_dir: Path, lookback_min: int, estimators: list[str], b2: bool =
                 predict_inflight(conn, model, lookback_min)
 
 
-def predict_static(conn, model: dict, lookback_min: int, estimators: list[str]) -> None:
+def static_estimators(preds, gid, family, requested):
+    """Keep the first usable try forecast in API preference order by default."""
+    for name in requested if requested is not None else ("B1c", "B1c*", "B0"):
+        p = preds[name]
+        if pd.isna(p.at[gid, "p50"]) or pd.isna(p.at[gid, "p90"]):
+            continue
+        yield name
+        if requested is None and family == "try":
+            return
+
+
+def predict_static(conn, model: dict, lookback_min: int, estimators: list[str] | None) -> None:
     dec = pd.DataFrame(conn.execute(LIVE_GROUPS_SQL, {"lookback": lookback_min, "delay": g.PRED_DELAY_S,
                                                    "max_dec_hours": MAX_DECISION_HOURS}).fetchall(),
                        columns=["task_group_id", "dec_created", "dec_resolved"])
@@ -273,12 +284,10 @@ def predict_static(conn, model: dict, lookback_min: int, estimators: list[str]) 
         return
     preds = g.predict_all(model, groups, known)
     rows = []
-    for est in estimators:
-        p = preds[est]
-        for gid, r in groups.iterrows():
+    for gid, r in groups.iterrows():
+        for est in static_estimators(preds, gid, r["repo_family"], estimators):
+            p = preds[est]
             p50, p90 = p.at[gid, "p50"], p.at[gid, "p90"]
-            if pd.isna(p50) or pd.isna(p90):
-                continue
             rows.append((float(r["t0"]), float(r["t_pred"]), float(p50), float(p90), int(r["n_known"]),
                          gid, est, r["repo_family"], model["version"]))
     with conn.cursor() as cur:
@@ -469,7 +478,7 @@ def main(argv=None) -> None:
     p.add_argument("--lookback-min", type=int, default=30)
     # B1i/B1i* dropped from live 2026-11-20: independence assumption over-covers
     # (offline try cov90 0.996, w2x 0.52). Still computed offline for reference.
-    p.add_argument("--estimators", default="B0,B1c,B1c*")
+    p.add_argument("--estimators", help="write this comma-separated list for all families, including try")
     # On since 2026-11-26 (G3 live shadow); --no-b2 to skip.
     p.add_argument("--b2", action=argparse.BooleanOptionalAction, default=True,
                    help="also write in-flight re-estimates (estimators 'B2*+<c>m' and 'B2q*+<c>m')")
@@ -479,7 +488,7 @@ def main(argv=None) -> None:
     elif a.cmd == "export-json":
         export_json(a.data_dir.expanduser())
     else:
-        predict(a.data_dir.expanduser(), a.lookback_min, a.estimators.split(","), a.b2)
+        predict(a.data_dir.expanduser(), a.lookback_min, a.estimators.split(",") if a.estimators else None, a.b2)
 
 
 if __name__ == "__main__":

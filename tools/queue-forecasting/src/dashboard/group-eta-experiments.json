@@ -1,7 +1,38 @@
 {
   "decision": "Keep B2q* in flight. Predicting the probability of finishing by each deadline improved median accuracy in all three replays. Quiet periods still have overly conservative upper bounds.",
-  "next": "Verify C1 and C1m shadow inputs on fresh quiet and congested weeks. Preserve older congestion examples when refreshing the model.",
+  "next": "Compare the C1 and C1m pilots against B2q* after outcomes mature. Track pairing gaps and late estimates separately.",
   "studies": [
+    {
+      "date": "2026-12-17",
+      "kind": "Exploratory",
+      "title": "Can M4 queue position improve remaining time?",
+      "sample": "Nov 27–Dec 5, 2026 · full history, paired daily folds",
+      "n": 10799,
+      "finding": "Queue position improved individual wait estimates. Giving C1 four extra estimates for the last M4 start saved about one minute of group error here, but raised P90 loss. Earlier and quiet replays showed no consistent gain. Keep these features offline.",
+      "rows": [
+        {
+          "name": "B2q* baseline",
+          "w2x": 0.5789424946754329,
+          "cov90": 0.8510047226595056,
+          "mae": 118.87416602051991,
+          "pin90": 44.24549046066576
+        },
+        {
+          "name": "C1",
+          "w2x": 0.6961755718122048,
+          "cov90": 0.9067506250578757,
+          "mae": 95.79495434064762,
+          "pin90": 31.73556810136281
+        },
+        {
+          "name": "C1 with M4 wait estimates",
+          "w2x": 0.695805167145106,
+          "cov90": 0.8996203352162238,
+          "mae": 94.82832823979308,
+          "pin90": 32.39939162392111
+        }
+      ]
+    },
     {
       "date": "2026-12-17",
       "kind": "Exploratory",

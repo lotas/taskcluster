@@ -44,6 +44,7 @@ const TARGETS = [
   { table: 'queue_forecast_group_predictions_shadow', column: 'predicted_at' },
   { table: 'queue_forecast_run_predictions_shadow',   column: 'predicted_at' },
   { table: 'queue_forecast_c1_shadow', column: 'predicted_at', optional: true },
+  { table: 'queue_forecast_initial_shadow', column: 'predicted_at', optional: true },
   { table: 'queue_forecast_api_counts', column: 'sampled_at', optional: true },
 ];
 

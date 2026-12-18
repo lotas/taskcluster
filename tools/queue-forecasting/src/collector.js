@@ -4,7 +4,7 @@ import taskcluster from '@taskcluster/client';
 import { Client, consume, pulseCredentials } from '@taskcluster/lib-pulse';
 import { createNoOpMonitor } from './monitor.js';
 import { createTaskCache } from './cache.js';
-import { createPool, upsertTask, upsertTaskRun, enrichTask, getUnenrichedTaskIds } from './db.js';
+import { createPool, upsertTask, upsertTaskRun, enrichTask, backfillCandidates } from './db.js';
 import { taskDefToEnrichment } from './task-enrichment.js';
 import { createQueueCounter } from './queue-counts.js';
 import { queueSamples } from './queue-samples.js';
@@ -26,6 +26,7 @@ let inFlightFetches = 0;
 const inFlightTaskIds = new Set();
 const BACKFILL_INTERVAL_MS = 60_000; // 1 minute
 const MAX_BACKFILL_RETRIES = 3;
+const staleBackfill = new Set();
 const backfillFailCounts = new Map(); // taskId -> attempt count
 
 const SYNC_INTERVAL_MS = 60_000;
@@ -314,6 +315,7 @@ async function handleMessage(message) {
   // Fire-and-forget API enrichment (does not block ack)
   if (payload.status) {
     const taskId = payload.status.taskId;
+    staleBackfill.delete(taskId);
     if (!taskCache.has(taskId)) {
       backgroundApiFetch(taskId, payload.status).catch(() => {});
     }
@@ -356,7 +358,7 @@ async function backfillSweep() {
     const exhaustedIds = [...backfillFailCounts.entries()]
       .filter(([, count]) => count >= MAX_BACKFILL_RETRIES)
       .map(([id]) => id);
-    const taskIds = await getUnenrichedTaskIds(pool, 200, exhaustedIds);
+    const taskIds = await backfillCandidates(pool, exhaustedIds, staleBackfill);
     if (taskIds.length === 0) return;
     console.log(`[backfill] Found ${taskIds.length} unenriched tasks, fetching...`);
 

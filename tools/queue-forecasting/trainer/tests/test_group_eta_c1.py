@@ -143,3 +143,17 @@ def test_model_roundtrip_and_live_matrix(tmp_path):
     batch = records(stored, row, version(path))
     assert len(batch) == 1
     assert len(json.loads(batch[0][7])) == 66
+
+
+def test_changed_graph_does_not_suppress_other_groups():
+    from scripts.group_eta_c1_shadow import matching_graphs
+
+    due, tasks, *_ = sample()
+    batch = pd.concat([due, due.assign(c_min=120), due.assign(task_group_id="b")], ignore_index=True)
+    graph = pd.concat([tasks, tasks.assign(task_id="later", created=1201.),
+                       tasks.assign(task_id="before", created=999.)], ignore_index=True)
+    matched, known = matching_graphs(batch, graph)
+    assert matched.c_min.tolist() == [60, 120]
+    assert known.task_id.tolist() == ["t"]
+    none, _ = matching_graphs(batch, graph.assign(created=1100.))
+    assert none.empty

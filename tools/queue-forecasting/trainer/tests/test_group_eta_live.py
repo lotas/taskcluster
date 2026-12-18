@@ -227,3 +227,15 @@ def test_days_missing(tmp_path):
     pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "2026-12-01.parquet")
     pd.DataFrame({"a": [1], "blocked_from": [1.0]}).to_parquet(tmp_path / "2026-12-02.parquet")
     assert live._days_missing(tmp_path, d, d + dt.timedelta(days=2), "blocked_from") == [d]
+
+
+def test_static_try_only_persists_preferred_available_estimate():
+    names = ["B1c", "B1c*", "B0"]
+    preds = {name: pd.DataFrame({"p50": [120.], "p90": [240.]}) for name in names}
+    assert list(live.static_estimators(preds, 0, "try", None)) == ["B1c"]
+    assert list(live.static_estimators(preds, 0, "try", names)) == names
+    assert list(live.static_estimators(preds, 0, "autoland", None)) == names
+    preds["B1c"].at[0, "p90"] = np.nan
+    assert list(live.static_estimators(preds, 0, "try", None)) == ["B1c*"]
+    preds["B1c*"].at[0, "p50"] = np.nan
+    assert list(live.static_estimators(preds, 0, "try", None)) == ["B0"]

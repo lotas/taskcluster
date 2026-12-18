@@ -3,6 +3,7 @@
  * writes a static index.html + status.html to OUTPUT_DIR every INTERVAL_MS.
  */
 import pg from 'pg';
+import { queryPilotPairs, renderPilots } from './dashboard/group-eta-pilots.js';
 import { renderExperiments } from './dashboard/group-eta-experiments.js';
 import fs from 'fs';
 import path from 'path';
@@ -2239,6 +2240,9 @@ async function queryGroupEtaScored(pool, days, estimators, minAgeHours) {
     ), lab AS (
       SELECT pg.task_group_id,
              extract(epoch FROM max(r.resolved_at) - pg.t0)::float8 AS span,
+             count(DISTINCT t.task_id)::int AS graph_size,
+             extract(epoch FROM max(r.resolved_at) FILTER (WHERE (r.run_id=0 AND r.started_at IS NULL
+               AND r.reason_resolved='deadline-exceeded' AND r.pending_at=r.resolved_at) IS NOT TRUE) - pg.t0)::float8 AS ran_y,
              bool_or(r.task_id IS NULL OR r.resolved_at IS NULL) AS incomplete
       FROM pg
       JOIN queue_forecast_tasks t
@@ -2249,6 +2253,7 @@ async function queryGroupEtaScored(pool, days, estimators, minAgeHours) {
     )
     SELECT p.task_group_id, coalesce(p.repo_family, '(none)') AS repo_family,
            p.estimator, p.n_known, p.t_pred::date::text AS d,
+           l.graph_size, l.ran_y, p.t_pred < now() - interval '3 days' AS mature,
            l.span AS y, p.p50_s AS p50, p.p90_s AS p90, l.incomplete
     FROM queue_forecast_group_predictions_shadow p
     JOIN lab l USING (task_group_id)
@@ -2908,11 +2913,12 @@ function buildGroupsPage(g, fitMtime) {
 the original graph will finish: <b>label</b> = latest resolution among tasks created by the prediction time, minus
 <b>t0</b> (earliest task_created). The prediction is made once, ~2 min after the decision task resolves. Estimators:
 <b>B0</b> history by family &times; size; <b>B1c</b> (default) max over tasks of per-task-name offset quantiles; <b>B1c*</b>
-B1c with per-family calibration (worse than B1c offline and live, kept for comparison). Not shown to users. Internal try bars: cov90 in [${GROUP_TRY_BARS.covLo}, ${GROUP_TRY_BARS.covHi}], w2x &ge; ${GROUP_TRY_BARS.w2x}.</div>
+B1c with per-family calibration. From Dec 17, try stores only the preferred available static forecast (B1c, then B1c*, then B0). Older comparison rows remain in the scorecard. Not shown to users. Internal try bars: cov90 in [${GROUP_TRY_BARS.covLo}, ${GROUP_TRY_BARS.covHi}], w2x &ge; ${GROUP_TRY_BARS.w2x}.</div>
 
 <p><a href="#experiments">View remaining time experiments and decisions ↓</a></p>
 <h2>Pipeline</h2>
 ${renderGroupMeta(g, fitMtime)}
+${renderPilots(g.pairs, g.scored, groupMetrics)}
 
 <h2>Scorecard (last ${GROUP_SCORE_DAYS} days, groups &ge; ${GROUP_SCORE_MIN_AGE_HOURS}h old)</h2>
 <div class="meta">Only fully resolved groups (the weekly report uses &ge; 1 day; the official scorecard is there). w2x = actual within [p50/2, 2&times;p50]; cov90 = actual &le; p90. Bars colour try rows only.</div>
@@ -3076,6 +3082,11 @@ async function generate() {
       groupEta = await queryGroupEtaData(pool);
     } catch (err) {
       console.error(`[dashboard-gen] group ETA queries failed: ${err.message}`);
+    }
+    try {
+      groupEta.pairs = await queryPilotPairs(pool);
+    } catch (err) {
+      console.warn(`[dashboard-gen] pilot counts unavailable: ${err.message}`);
     }
     const fitMtime = groupEtaFitMtime();
     fs.writeFileSync(path.join(OUTPUT_DIR, 'groups.html'), buildGroupsPage(groupEta, fitMtime));

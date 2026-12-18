@@ -144,15 +144,36 @@ const UNENRICHED_TASKS_SQL = `
 SELECT task_id
 FROM queue_forecast_tasks
 WHERE metadata_name IS NULL
-  AND ($2::text[] IS NULL OR task_id != ALL($2::text[]))
+  AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS skipped(id) WHERE skipped.id = task_id)
 ORDER BY task_id
-LIMIT $1;
+LIMIT $1
 `;
 
 export async function getUnenrichedTaskIds(pool, limit = 200, excludeTaskIds = []) {
   const excludeParam = excludeTaskIds.length > 0 ? excludeTaskIds : null;
   const res = await pool.query(UNENRICHED_TASKS_SQL, [limit, excludeParam]);
   return res.rows.map(r => r.task_id);
+}
+
+// Bound random run-index reads even when the entire backlog is old. Missing
+// timestamps remain eligible. Only the automatic retry sweep uses this policy.
+const BACKFILL_SQL = `
+WITH candidates AS MATERIALIZED (${UNENRICHED_TASKS_SQL})
+SELECT c.task_id, (
+  SELECT max(greatest(r.pending_at, r.started_at, r.resolved_at))
+  FROM queue_forecast_task_runs r WHERE r.task_id = c.task_id
+) < now() - interval '30 days' AS stale
+FROM candidates c;
+`;
+
+export async function backfillCandidates(pool, exhausted, stale) {
+  const { rows } = await pool.query(BACKFILL_SQL, [1000, [...exhausted, ...stale]]);
+  const ids = [];
+  for (const row of rows) {
+    if (row.stale) stale.add(row.task_id);
+    else if (ids.length < 200) ids.push(row.task_id);
+  }
+  return ids;
 }
 
 // --- Repo-family backfill ---
