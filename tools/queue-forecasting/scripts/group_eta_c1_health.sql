@@ -17,6 +17,7 @@ SELECT b.c_min, count(*) AS eligible, count(x.predicted_at) AS paired,
   count(*) FILTER (WHERE (x.features->>'contest_active_count')::float8 = 0) AS no_active_runs
 FROM eligible b LEFT JOIN queue_forecast_c1_shadow x
   ON b.task_group_id=x.task_group_id AND b.c_min=x.c_min AND x.model_version=:'version'
+  AND x.baseline_at=b.predicted_at
 GROUP BY 1 ORDER BY 1;
 
 -- One comparison per worker-counter sample. Nearest API response within 90 seconds,
@@ -38,3 +39,17 @@ SELECT task_queue_id, count(*) AS worker_samples, count(api_claims) AS matched,
   round(avg(abs(api_claims-local_claims)),1) AS mae_claims,
   max(abs(api_claims-local_claims)) AS max_gap, max(pending_tasks) AS peak_matched_pending
 FROM matched GROUP BY 1 ORDER BY 1;
+
+-- B2* commits before B2q*. Once B2* exists the scheduler skips that checkpoint.
+-- These gaps are invisible in the C1 denominator. They can also reflect model
+-- eligibility differences. A failure before both writes is invisible here too.
+SELECT date_trunc('hour', b.predicted_at AT TIME ZONE 'UTC') AS hour_utc,
+       count(*) AS b2_rows, count(*) FILTER (WHERE q.task_group_id IS NULL) AS without_b2q,
+       count(*) FILTER (WHERE q.task_group_id IS NULL AND b.repo_family='try') AS try_without_b2q
+FROM queue_forecast_group_predictions_shadow b
+JOIN (VALUES (15),(30),(60),(120)) c(c_min) ON b.estimator='B2*+'||c.c_min||'m'
+LEFT JOIN queue_forecast_group_predictions_shadow q
+  ON q.task_group_id=b.task_group_id AND q.estimator='B2q*+'||c.c_min||'m'
+WHERE b.predicted_at >= :'since'::timestamptz AND b.predicted_at < now()-interval '20 minutes'
+GROUP BY 1 HAVING count(*) FILTER (WHERE q.task_group_id IS NULL)>0
+ORDER BY 1;

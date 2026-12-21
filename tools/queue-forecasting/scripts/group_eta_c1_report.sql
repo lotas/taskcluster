@@ -46,7 +46,10 @@ SELECT week,c_min,est,coalesce(pressure,'all') AS pressure,
   coalesce(timely::text,'all') AS timely,count(*) AS n,avg(abs(y-p50))/60 AS mae_min,
   avg((y BETWEEN p50/2 AND p50*2)::int) AS w2x, avg((y<=p90)::int) AS cov90,
   avg(greatest(.9*(y-p90),.1*(p90-y)))/60 AS pin90_min
-FROM scores GROUP BY GROUPING SETS ((week,c_min,est),(week,c_min,est,pressure,timely))
+-- Use pressure='all', timely='true' for the primary checkpoint comparison.
+FROM scores GROUP BY GROUPING SETS (
+  (week,c_min,est), (week,c_min,est,timely), (week,c_min,est,pressure,timely)
+)
 ORDER BY 1,2,3,4,5;
 
 -- Stability across consecutive observed checkpoints of the same group.

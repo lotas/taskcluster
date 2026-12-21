@@ -1,0 +1,188 @@
+diff --git a/tools/queue-forecasting/src/dashboard-gen.js b/tools/queue-forecasting/src/dashboard-gen.js
+--- a/tools/queue-forecasting/src/dashboard-gen.js
++++ b/tools/queue-forecasting/src/dashboard-gen.js
+@@ -3,6 +3,7 @@
+  * writes a static index.html + status.html to OUTPUT_DIR every INTERVAL_MS.
+  */
+ import pg from 'pg';
++import { groupedBands } from './dashboard/grouped-bands.js';
+ import { queryPilotPairs, renderPilots } from './dashboard/group-eta-pilots.js';
+ import { renderExperiments } from './dashboard/group-eta-experiments.js';
+ import fs from 'fs';
+@@ -507,62 +508,12 @@
+   return rows;
+ }
+ 
+-function queryAggregationsByReason(pool, windowDays) {
+-  return queryAggByDim(pool, windowDays, `COALESCE(r.reason_resolved, '(null)')`);
+-}
+-
+ function queryAggregationsByScheduler(pool, windowDays) {
+   return queryAggByDim(
+     pool, windowDays,
+     `COALESCE(t.scheduler_id, '(null)')`,
+     `JOIN queue_forecast_tasks t USING (task_id)`,
+   );
+-}
+-
+-function queryAggregationsByPriority(pool, windowDays) {
+-  return queryAggByDim(pool, windowDays, `COALESCE(r.priority_at_pending, '(null)')`);
+-}
+-
+-function queryAggregationsByWaitBaselineLevel(pool, windowDays) {
+-  return queryAggByDim(
+-    pool, windowDays,
+-    `COALESCE(p.input_features->'baselines'->'wait'->>'level', '(none)')`,
+-  );
+-}
+-
+-function queryAggregationsByRunBaselineLevel(pool, windowDays) {
+-  return queryAggByDim(
+-    pool, windowDays,
+-    `COALESCE(p.input_features->'baselines'->'duration'->>'level', '(none)')`,
+-  );
+-}
+-
+-// Sample-size buckets: log-scaled bands. '(none)' means no baseline was used.
+-const SAMPLE_BUCKET_SQL = `
+-  CASE
+-    WHEN $S IS NULL                  THEN '(none)'
+-    WHEN $S < 10                     THEN '<10'
+-    WHEN $S < 100                    THEN '10-99'
+-    WHEN $S < 1000                   THEN '100-999'
+-    WHEN $S < 10000                  THEN '1k-10k'
+-    ELSE                                  '10k+'
+-  END
+-`;
+-
+-function queryAggregationsByWaitBaselineSampleSize(pool, windowDays) {
+-  const expr = SAMPLE_BUCKET_SQL.replaceAll(
+-    '$S',
+-    `NULLIF(p.input_features->'baselines'->'wait'->>'sample_size','')::bigint`,
+-  );
+-  return queryAggByDim(pool, windowDays, expr);
+-}
+-
+-function queryAggregationsByRunBaselineSampleSize(pool, windowDays) {
+-  const expr = SAMPLE_BUCKET_SQL.replaceAll(
+-    '$S',
+-    `NULLIF(p.input_features->'baselines'->'duration'->>'sample_size','')::bigint`,
+-  );
+-  return queryAggByDim(pool, windowDays, expr);
+ }
+ 
+ const WAIT_DURATION_BUCKET_SQL = `
+@@ -716,30 +667,11 @@
+   data.aggByQueue = await timed(
+     'queryAggregationsByQueue', queryAggregationsByQueue(pool, AGGREGATIONS_WINDOW_DAYS),
+   );
+-  data.aggByReason = await timed(
+-    'queryAggregationsByReason', queryAggregationsByReason(pool, AGGREGATIONS_WINDOW_DAYS),
+-  );
++  Object.assign(data, await timed(
++    'groupedBands', groupedBands(pool, AGGREGATIONS_WINDOW_DAYS, bandCountsSql),
++  ));
+   data.aggByScheduler = await timed(
+     'queryAggregationsByScheduler', queryAggregationsByScheduler(pool, AGGREGATIONS_WINDOW_DAYS),
+-  );
+-  data.aggByPriority = await timed(
+-    'queryAggregationsByPriority', queryAggregationsByPriority(pool, AGGREGATIONS_WINDOW_DAYS),
+-  );
+-  data.aggByWaitBaselineLevel = await timed(
+-    'queryAggregationsByWaitBaselineLevel',
+-    queryAggregationsByWaitBaselineLevel(pool, AGGREGATIONS_WINDOW_DAYS),
+-  );
+-  data.aggByWaitBaselineSample = await timed(
+-    'queryAggregationsByWaitBaselineSampleSize',
+-    queryAggregationsByWaitBaselineSampleSize(pool, AGGREGATIONS_WINDOW_DAYS),
+-  );
+-  data.aggByRunBaselineLevel = await timed(
+-    'queryAggregationsByRunBaselineLevel',
+-    queryAggregationsByRunBaselineLevel(pool, AGGREGATIONS_WINDOW_DAYS),
+-  );
+-  data.aggByRunBaselineSample = await timed(
+-    'queryAggregationsByRunBaselineSampleSize',
+-    queryAggregationsByRunBaselineSampleSize(pool, AGGREGATIONS_WINDOW_DAYS),
+   );
+   data.aggByWaitBucket = await timed(
+     'queryAggregationsByWaitBucket', queryAggregationsByWaitBucket(pool, AGGREGATIONS_WINDOW_DAYS),
+diff --git a/tools/queue-forecasting/src/dashboard/grouped-bands.js b/tools/queue-forecasting/src/dashboard/grouped-bands.js
+new file mode 100644
+--- /dev/null
++++ b/tools/queue-forecasting/src/dashboard/grouped-bands.js
+@@ -0,0 +1,45 @@
++// All six dimensions use the same population, time window and wait/run counts.
++// GROUPING identifies the active key even for a missing baseline.
++const dimensions = {
++  aggByReason: "COALESCE(r.reason_resolved, '(null)')",
++  aggByPriority: "COALESCE(r.priority_at_pending, '(null)')",
++};
++for (const [name, kind] of [['Wait', 'wait'], ['Run', 'duration']]) {
++  const features = "p.input_features->'baselines'->'" + kind + "'";
++  const sample = "NULLIF(" + features + "->>'sample_size','')::bigint";
++  dimensions['aggBy' + name + 'BaselineLevel'] = "COALESCE(" + features + "->>'level', '(none)')";
++  dimensions['aggBy' + name + 'BaselineSample'] = `CASE
++    WHEN ${sample} IS NULL THEN '(none)'
++    WHEN ${sample} < 10 THEN '<10'
++    WHEN ${sample} < 100 THEN '10-99'
++    WHEN ${sample} < 1000 THEN '100-999'
++    WHEN ${sample} < 10000 THEN '1k-10k'
++    ELSE '10k+' END`;
++}
++
++export async function groupedBands(pool, windowDays, bandCountsSql) {
++  const keys = Object.keys(dimensions);
++  const cols = keys.map((_, i) => 'd' + i);
++  const fields = keys.map((key, i) => dimensions[key] + ' AS ' + cols[i]);
++  const cases = keys.map((key, i) => `WHEN GROUPING(${cols[i]}) = 0 THEN '${key}'`);
++  const { rows } = await pool.query(`
++    SELECT CASE ${cases.join(' ')} END AS dimension,
++           COALESCE(${cols.join(', ')}) AS dim,
++           ${bandCountsSql('r.wait_duration_s', 'r.wait_p50_s', 'r.wait_p90_s', 'wait')},
++           ${bandCountsSql('r.run_duration_s', 'r.run_p50_s', 'r.run_p90_s', 'run')}
++    FROM (
++      SELECT r.reason_resolved, r.wait_duration_s, r.run_duration_s,
++             p.wait_p50_s, p.wait_p90_s, p.run_p50_s, p.run_p90_s,
++             ${fields.join(', ')}
++      FROM queue_forecast_run_predictions p
++      JOIN queue_forecast_task_runs r USING (task_id, run_id)
++      WHERE r.resolved_at IS NOT NULL
++        AND r.resolved_at >= now() - ($1 || ' days')::interval
++    ) r
++    GROUP BY GROUPING SETS (${cols.join(', ')})
++    ORDER BY dimension, wait_all_n DESC, dim ASC NULLS LAST
++  `, [windowDays]);
++  const result = Object.fromEntries(keys.map(key => [key, []]));
++  for (const { dimension, ...row } of rows) result[dimension].push(row);
++  return result;
++}
+diff --git a/tools/queue-forecasting/test/grouped-bands.test.js b/tools/queue-forecasting/test/grouped-bands.test.js
+new file mode 100644
+--- /dev/null
++++ b/tools/queue-forecasting/test/grouped-bands.test.js
+@@ -0,0 +1,25 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { groupedBands } from '../src/dashboard/grouped-bands.js';
++
++test('one historical join returns six cache arrays and preserves DB ordering', async () => {
++  let calls = 0;
++  const pool = { async query(sql, params) {
++    calls++;
++    assert.deepEqual(params, [30]);
++    assert.equal(sql.match(/JOIN queue_forecast_task_runs/g).length, 1);
++    assert.match(sql, /GROUPING SETS \(d0, d1, d2, d3, d4, d5\)/);
++    return { rows: [
++      { dimension: 'aggByReason', dim: 'failed', wait_all_n: '25' },
++      { dimension: 'aggByReason', dim: '(null)', wait_all_n: '3' },
++      { dimension: 'aggByRunBaselineSample', dim: '(none)', wait_all_n: '2' },
++    ] };
++  } };
++  const actual = await groupedBands(pool, 30, () => 'count(*)');
++  assert.equal(calls, 1);
++  assert.deepEqual(actual, {
++    aggByReason: [{ dim: 'failed', wait_all_n: '25' }, { dim: '(null)', wait_all_n: '3' }],
++    aggByPriority: [], aggByWaitBaselineLevel: [], aggByWaitBaselineSample: [],
++    aggByRunBaselineLevel: [], aggByRunBaselineSample: [{ dim: '(none)', wait_all_n: '2' }],
++  });
++});

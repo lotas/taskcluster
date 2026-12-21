@@ -1,0 +1,150 @@
+diff --git a/tools/queue-forecasting/trainer/scripts/group_eta_live.py b/tools/queue-forecasting/trainer/scripts/group_eta_live.py
+--- a/tools/queue-forecasting/trainer/scripts/group_eta_live.py
++++ b/tools/queue-forecasting/trainer/scripts/group_eta_live.py
+@@ -114,21 +114,26 @@
+ B2Q_PREFIX = "B2q*+"
+ 
+ # Checkpoints due: static rows (any non-B2 estimator; all share t0/t_pred) whose
+-# t_pred + c fell in the window and that have no B2* row for c yet. predicted_at >=
++# t_pred + c fell in the window and still need B2* or a calibrated B2q*. predicted_at >=
+ # t_pred, so the predicted_at bound (index) cannot drop a due checkpoint.
+ B2_DUE_SQL = """
+ SELECT s.task_group_id, extract(epoch FROM s.t0)::float8 AS t0,
+-       extract(epoch FROM s.t_pred)::float8 AS t_pred, s.repo_family, s.n_known, c.c_min
++       extract(epoch FROM s.t_pred)::float8 AS t_pred, s.repo_family, s.n_known, c.c_min,
++       b.task_group_id IS NULL AS need_b2, q.task_group_id IS NULL AS need_b2q
+ FROM (SELECT DISTINCT ON (task_group_id) task_group_id, t0, t_pred, repo_family, n_known
+       FROM queue_forecast_group_predictions_shadow
+       WHERE predicted_at > now() - make_interval(mins => %(lookback)s + %(max_c)s)
+         AND strpos(estimator, '+') = 0  -- static rows only (in-flight names are '<est>+<c>m')
+       ORDER BY task_group_id, predicted_at) s
+ CROSS JOIN unnest(%(checkpoints)s::int[]) AS c(c_min)
++LEFT JOIN queue_forecast_group_predictions_shadow b
++  ON b.task_group_id=s.task_group_id AND b.estimator='B2*+' || c.c_min || 'm'
++LEFT JOIN queue_forecast_group_predictions_shadow q
++  ON q.task_group_id=s.task_group_id AND q.estimator='B2q*+' || c.c_min || 'm'
+ WHERE s.t_pred + make_interval(mins => c.c_min) >  now() - make_interval(mins => %(lookback)s)
+   AND s.t_pred + make_interval(mins => c.c_min) <= now() - make_interval(secs => %(delay)s)
+-  AND NOT EXISTS (SELECT 1 FROM queue_forecast_group_predictions_shadow b
+-                  WHERE b.task_group_id = s.task_group_id AND b.estimator = 'B2*+' || c.c_min || 'm')
++  AND (b.task_group_id IS NULL OR
++       (c.c_min = ANY(%(calibrated)s::int[]) AND q.task_group_id IS NULL))
+ """
+ 
+ # Original-graph tasks of the due groups with their resolution state. Final state per
+@@ -298,9 +303,12 @@
+ 
+ def predict_inflight(conn, model: dict, lookback_min: int) -> None:
+     cps = list(inflight.CHECKPOINTS_MIN)
+-    due = pd.DataFrame(conn.execute(B2_DUE_SQL, {"lookback": lookback_min, "max_c": max(cps), "checkpoints": cps,
+-                                                 "delay": g.PRED_DELAY_S}).fetchall(),
+-                       columns=["task_group_id", "t0", "t_pred", "repo_family", "n_known", "c_min"])
++    calibrated = [c for c in cps if model.get("b2q_factors", {}).get(c) is not None]
++    params = {"lookback": lookback_min, "max_c": max(cps), "checkpoints": cps,
++              "delay": g.PRED_DELAY_S, "calibrated": calibrated}
++    due = pd.DataFrame(conn.execute(B2_DUE_SQL, params).fetchall(),
++                       columns=["task_group_id", "t0", "t_pred", "repo_family", "n_known", "c_min",
++                                "need_b2", "need_b2q"])
+     if due.empty:
+         print("[group-eta predict] B2*: no checkpoints due")
+         return
+@@ -311,15 +319,23 @@
+     ba = bool(model.get("blocked_aware", False))
+     if ba:
+         tasks["blocked_from"] = g.blocked_from(tasks).to_numpy()
+-    rows = b2_rows(model, due, tasks)
+-    with conn.cursor() as cur:
+-        cur.executemany(INSERT_SQL, rows)
+-    conn.commit()
+-    print(f"[group-eta predict] B2*: {len(due)} checkpoints due, {len(rows)} rows "
+-          f"(others had no running task at tau)", flush=True)
++    # Preserve the independent fallback commit. A later tick can retry only
++    # the missing queue-aware forecast inside the original eligibility window.
++    base = due[due.need_b2]
++    if not base.empty:
++        rows = b2_rows(model, base, tasks[tasks.task_group_id.isin(base.task_group_id)])
++        with conn.cursor() as cur:
++            cur.executemany(INSERT_SQL, rows)
++        conn.commit()
++        print(f"[group-eta predict] B2*: {len(base)} checkpoints due, {len(rows)} rows "
++              f"(others had no running task at tau)", flush=True)
+     if "b2q_factors" not in model:
+         print(f"[group-eta predict] B2q*: model {model['version']} has no b2q_factors, skipped", flush=True)
+         return
++    due = due[due.need_b2q & due.c_min.isin(calibrated)]
++    if due.empty:
++        return
++    params["gids"] = due.task_group_id.unique().tolist()
+     runs = pd.DataFrame(conn.execute(B2Q_RUNS_SQL, {"gids": hdr.index.tolist(), "lo": float(hdr["t0"].min()),
+                                                     "hi": float(hdr["t_pred"].max())}).fetchall(),
+                         columns=B2Q_RUNS_COLS)
+diff --git a/tools/queue-forecasting/trainer/tests/test_group_eta_live.py b/tools/queue-forecasting/trainer/tests/test_group_eta_live.py
+--- a/tools/queue-forecasting/trainer/tests/test_group_eta_live.py
++++ b/tools/queue-forecasting/trainer/tests/test_group_eta_live.py
+@@ -190,7 +190,7 @@
+     """Group R at tau = 220 + 900: task0 failed at 300, task1 (needs task0) never ran -> blocked
+     since 300; everything else resolved by 700. Only task1 is 'unresolved' at tau."""
+     nan = np.nan
+-    due = [("R", 0.0, 220.0, "try", 6, 15)]
++    due = [("R", 0.0, 220.0, "try", 6, 15, True, True)]
+     tasks = [("R", "try", "decision", 0.0, 1, 0, 100.0, "R", "all-completed", [], 0.0, "completed"),
+              ("R", "try", "task0", 60.0, 1, 0, 300.0, "R-t0", "all-completed", ["R"], 100.0, "failed"),
+              ("R", "try", "task1", 60.0, 0, 0, None, "R-t1", "all-completed", ["R-t0"], None, None)]
+@@ -239,3 +239,57 @@
+     assert list(live.static_estimators(preds, 0, "try", None)) == ["B1c*"]
+     preds["B1c*"].at[0, "p50"] = np.nan
+     assert list(live.static_estimators(preds, 0, "try", None)) == ["B0"]
++
++
++@pytest.mark.parametrize("need_b2, need_q, expected", [
++    (False, True, ["B2q*+15m"]), (True, False, ["B2*+15m"]),
++])
++def test_retry_only_missing_estimator(need_b2, need_q, expected):
++    answers = _blocked_answers()
++    answers[live.B2_DUE_SQL] = [("R", 0.0, 220.0, "try", 6, 15, need_b2, need_q)]
++    if not need_q:
++        del answers[live.B2Q_RUNS_SQL]
++    conn = _FakeConn(answers)
++    live.predict_inflight(conn, _b2q_model(), 30)
++    assert [r[6] for r in conn.inserted] == expected
++
++
++def test_unavailable_factor_skips_queue_read():
++    answers = _blocked_answers()
++    del answers[live.B2Q_RUNS_SQL]
++    model = _b2q_model()
++    del model["b2q_factors"][15]
++    conn = _FakeConn(answers)
++    live.predict_inflight(conn, model, 30)
++    assert [r[6] for r in conn.inserted] == ["B2*+15m"]
++
++
++def test_due_join_retries_only_calibrated_missing_checkpoints():
++    """Exercise the actual join predicates with a fixed candidate/time in SQLite."""
++    import sqlite3
++
++    db = sqlite3.connect(":memory:")
++    db.execute("CREATE TABLE queue_forecast_group_predictions_shadow(task_group_id, estimator)")
++    query = ("SELECT b.task_group_id IS NULL, q.task_group_id IS NULL "
++             "FROM (SELECT 'R' AS task_group_id) s CROSS JOIN (SELECT 15 AS c_min) c "
++             + _b2_join_sql())
++    for stored, calibrated, expected in [
++        ([], 0, [(1, 1)]),
++        (["B2*+15m"], 0, []),
++        (["B2*+15m"], 15, [(0, 1)]),
++        (["B2*+30m"], 15, [(1, 1)]),
++        (["B2q*+15m"], 15, [(1, 0)]),
++        (["B2*+15m", "B2q*+15m"], 15, []),
++    ]:
++        db.execute("DELETE FROM queue_forecast_group_predictions_shadow")
++        db.executemany("INSERT INTO queue_forecast_group_predictions_shadow VALUES ('R',?)",
++                       [(est,) for est in stored])
++        assert db.execute(query, (calibrated,)).fetchall() == expected
++    db.close()
++
++
++def _b2_join_sql():
++    sql = live.B2_DUE_SQL
++    joins = sql[sql.index("LEFT JOIN"):sql.index("WHERE s.t_pred")]
++    where = sql[sql.index("(b.task_group_id IS NULL OR"):]
++    return joins + " WHERE " + where.replace("ANY(%(calibrated)s::int[])", "?")
